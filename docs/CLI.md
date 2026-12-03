@@ -38,7 +38,7 @@ pymidscene --config ./suite.yaml          # 索引 yaml 的 files: 列表
 
 ## YAML 脚本结构
 
-顶层恰好一个平台块(`web` / `android` / `ios` / `interface`,`target` 是 `web`
+顶层恰好一个平台块(`web` / `android` / `ios` / `computer` / `harmony` / `connect` / `interface`,`target` 是 `web`
 的废弃别名),加可选 `config` / `agent`,再加 `tasks`:
 
 ```yaml
@@ -87,4 +87,50 @@ tasks:
   而非整批中止。
 - `--files` 匹配 0 个文件时退出码 1(fail-loud)。
 - summary 的 `generatedAt` 用确定性的 ISO-8601。
-- `serve`(本地静态服务器)与 `bridgeMode`(Chrome 扩展桥)暂不支持。
+
+## v1.19.0 迁移期间新增的入口
+
+要从命令行连接设备，可运行 `pymidscene connect info --url http://127.0.0.1:5820` 枚举服务端声明的原语和自定义动作。`pymidscene connect action NAME PARAMS` 和 `pymidscene connect primitive NAME PARAMS` 接受 JSON 对象。`pymidscene connect serve device.py` 启动一个导出 `device = ConnectDevice(...)` 的 Python 设备。
+
+- `pymidscene test FILE.yaml --config project.py --result-dir results` 执行原生 `cases/steps` 文档。一次可以传多个文件，`--concurrency` 控制同时运行的文件数。配置模块导出 `project = TestProject(...)`。可用 `Node` 注册异步 Python 函数，用 `agent_nodes()` 注册已有 Agent 操作，通过 `file_setup` 的异步上下文管理器提供该文件的 Agent。已有 JS 节点数组可用 `async with js_nodes(module) as nodes` 加载，节点在持久 Node 进程中执行。对照样例见 [native-test](../tests/upstream/native-test/project.py)。
+- 旧版 `tasks/flow` 的设备目标支持 `connect: {url: "http://127.0.0.1:5820"}`。可用 `MIDSCENE_CONNECT_TOKEN` 传入 Bearer 令牌。SDK 用 `await RemoteDevice.connect(...)` 打开远端设备，用 `await device.destroy()` 关闭客户端。安装 `pymidscene[connect-server]` 后，`pymidscene.connect.server.serve_device` 可将 Python 设备提供给官方客户端，设备定义与双向用例见 [Connect 互操作测试](../tests/upstream/test_connect_interop.py)。
+- `pymidscene benchmark-grounding score --dataset PATH/testcases --predictions predictions.json` 对录制预测离线评分。输入为按官方案例 ID 索引的 JSON 对象，值可为 `{"type":"POINT","center":[x,y]}`、`{"type":"REFUSAL"}` 或 `{"type":"ERROR","error":"timeout"}`。点坐标使用原图像素。标准输出包含数据来源、逐题结果、请求错误数和百分制准确率。
+
+## v1.19.0 平台和工具入口
+
+本地桌面需要 `pymidscene[computer]`。Linux X11 的输入依赖 `xdotool`，无现有 DISPLAY 的会话使用 Xvfb。macOS 需要允许屏幕录制与辅助功能。RDP 使用固定版本上游的原生助手，可通过 `MIDSCENE_RDP_HELPER` 指定已安装的二进制路径。Harmony 使用 PATH 或 `HDC_HOME` 中的 HDC，也接受 `--target` 中的 `hdcPath`。
+
+```powershell
+pymidscene computer devices
+pymidscene computer screenshot --output desktop.png
+pymidscene harmony devices
+pymidscene harmony --device-id DEVICE_ID screenshot --output harmony.jpeg
+pymidscene test create ./harmony-test --platform harmony
+pymidscene test nodes --platform harmony
+```
+
+旧版任务文件使用顶层 `computer:` 或 `harmony:`。Computer 接受 `displayId`、`headless` 或 RDP 的 `host` 与连接选项。Harmony 接受 `deviceId`、`hdcPath`、`appNameMapping` 和 `launch`。使用 SDK 构造平台 Agent 时，在 `finally` 中调用 `await agent.destroy()` 关闭设备并保存报告。
+
+Playground 通过 `pymidscene[playground]` 安装 Python 服务。服务使用 npm 安装的 `@midscene/playground@1.19.0` 的 `static` 目录。默认从当前目录的 `node_modules` 或 `NODE_PATH` 查找，也接受 `--frontend`。打开命令输出的本地 URL 后创建会话。
+
+```powershell
+npm install @midscene/playground@1.19.0
+pymidscene web --url https://example.com playground
+pymidscene computer playground
+pymidscene recorder replay ./recording.json --platform web --target '{"url":"https://example.com"}'
+```
+
+录制服务接收预览中的动作，`GET /recorder/export` 导出可回放的 JSON。浏览器扩展使用 `pymidscene[bridge]`。在 YAML 的 `web` 块设置 `bridgeMode: currentTab` 或 `bridgeMode: newTabWithUrl` 后，从扩展连接 CLI 输出的地址。使用 Puppeteer 等 JS 宿主启动的 Chrome 时，可在同一个 `web` 块指定 `cdpEndpoint`。本地 HTML 可用 `serve` 指向页面目录，搭配 `pymidscene[playground]` 启动回环 HTTP 服务。
+
+```powershell
+pymidscene model check
+pymidscene model verify
+pymidscene model benchmark-grounding prepare --testcases ../midscene-upstream/packages/benchmark-grounding/testcases
+pymidscene model benchmark-grounding run --testcases ../midscene-upstream/packages/benchmark-grounding/testcases --names WEB-v1-001 --output benchmark.json
+pymidscene model benchmark-grounding report benchmark.json --output benchmark.html
+pymidscene report merge run-a/results.json run-b/results.json --output merged
+pymidscene report badge merged/results.json --style card --output badge.svg
+pymidscene report view merged
+```
+
+`model verify` 和基准的 `run` 会请求已配置的模型。Test YAML 可通过 `pytest -p pymidscene.test.pytest_plugin --midscene-config midscene.config.py cases/` 执行。JS 宿主可加载 Python 包内的 `test/host-runner.cjs` 启动同一个运行器。

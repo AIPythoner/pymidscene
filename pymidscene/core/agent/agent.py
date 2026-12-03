@@ -6,11 +6,14 @@ Agent 核心类 - 对应 packages/core/src/agent/agent.ts
 
 from typing import Optional, Dict, Any, List, Union, Tuple
 import inspect
+import json
 import os
 import time
 import asyncio
+from contextvars import ContextVar
 
 from ..ai_model import call_ai
+from ..ai_model.locate_coordinates import pixel_location
 from ..ai_model.prompts import (
     system_prompt_to_locate_element,
     find_element_prompt,
@@ -18,7 +21,9 @@ from ..ai_model.prompts import (
     extract_data_prompt,
     parse_xml_extraction_response,
 )
-from ..agent.task_cache import TaskCache, PlanningCache, LocateCache
+from .prompt_context import CONTEXT_KEYS, with_context
+from .metrics import MetricsCollector
+from ..agent.task_cache import TaskCache, PlanningCache, LocateCache, MatchCacheResult
 from ..dump import ExecutionRecorder, SessionRecorder, create_session_recorder
 from ..types import ScreenshotItem
 from ...web_integration.base import AbstractInterface
@@ -35,8 +40,14 @@ from ...shared.env import (
     get_global_model_config_manager,
     INTENT_DEFAULT,
     INTENT_INSIGHT,
+    INTENT_LOCATE,
     INTENT_PLANNING,
 )
+
+
+_act_deep_locate: ContextVar[bool | None] = ContextVar("act_deep_locate", default=None)
+_action_cache_hits: ContextVar[list[MatchCacheResult] | None] = ContextVar("action_cache_hits", default=None)
+_planning_images: ContextVar[list[dict] | None] = ContextVar("planning_images", default=None)
 
 
 class Agent:
@@ -73,6 +84,7 @@ class Agent:
         enable_recording: bool = True,  # 默认启用记录
         driver_type: str = "playwright",
         report_dir: Optional[str] = None,
+        ai_contexts: dict[str, str] | None = None,
     ):
         """
         初始化 Agent
@@ -93,9 +105,15 @@ class Agent:
         """
         self.interface = interface
         self.driver_type = driver_type
+        self._metrics = MetricsCollector()
+        self._ai_contexts: dict[str, str] = {}
+        for key, value in (ai_contexts or {}).items():
+            self.set_ai_context(key, value)
+        self._frozen_frame = None
+        self._active_observer = None
 
         # 初始化模型配置管理器
-        if model_config:
+        if model_config is not None:
             # 使用传入的配置（隔离模式）
             self.model_config_manager = ModelConfigManager(model_config)
         else:
@@ -137,9 +155,59 @@ class Agent:
             f"recording={'enabled' if enable_recording else 'disabled'}"
         )
 
+    def set_ai_context(self, target: str, context: str | None) -> None:
+        """Set guidance for an upstream API name. None clears an override, '' masks the default."""
+        if target not in CONTEXT_KEYS:
+            raise ValueError(f"Unknown Agent context key: {target}")
+        if context is None:
+            self._ai_contexts.pop(target, None)
+        elif isinstance(context, str):
+            self._ai_contexts[target] = context
+        else:
+            raise TypeError("Agent context must be a string or None")
+
+    def _context(self, api: str, override: str | None) -> str:
+        contexts = getattr(self, "_ai_contexts", {})
+        return contexts.get(api, contexts.get("default", "")) if override is None else override
+
+    def _nested_context(self, api: str, context: str | None):
+        # Forward an explicit empty value when this API masks another API's settings.
+        return {"context": self._context(api, context)} if context is not None or getattr(self, "_ai_contexts", None) else {}
+
+    async def freeze_page_context(self) -> None:
+        """Pin perception to a fresh screenshot until unfreeze_page_context()."""
+        if self._active_observer:
+            raise RuntimeError("Stop the active observation before freezing the UI context")
+        self._frozen_frame = await self._capture_live_frame()
+
+    async def unfreeze_page_context(self) -> None:
+        self._frozen_frame = None
+
+    async def start_observing(
+        self, *, interval_ms: int = 1000, max_frames: int = 30, watchdog_ms: int = 300_000,
+    ):
+        from .observation import UIObserver
+
+        if self._frozen_frame is not None:
+            raise RuntimeError("Unfreeze the UI context before starting an observation")
+        if self._active_observer is not None:
+            raise RuntimeError("An observation is already active")
+        observer = UIObserver(self, interval_ms, max_frames, watchdog_ms)
+        self._active_observer = observer
+        try:
+            await observer.start()
+        except BaseException:
+            await observer.dispose()
+            raise
+        return observer
+
     def _get_model_config(self, intent: str = INTENT_DEFAULT) -> ModelConfig:
         """获取模型配置"""
         return self.model_config_manager.get_model_config(intent)
+
+    @property
+    def metrics(self) -> dict:
+        return self._metrics.snapshot()
 
     def _resolve_model_family(self, config: ModelConfig) -> str:
         """
@@ -162,6 +230,12 @@ class Agent:
         return "qwen2.5-vl"
 
     async def _capture_ai_screenshot(self) -> Tuple[str, Size]:
+        frame = getattr(self, "_frozen_frame", None)
+        if frame is not None:
+            return frame[0], dict(frame[1])
+        return await self._capture_live_frame()
+
+    async def _capture_live_frame(self) -> Tuple[str, Size]:
         """
         Capture a screenshot and normalize it to CSS-space dimensions
         before sending to the AI, matching JS `agent.ts:447-467`.
@@ -174,6 +248,8 @@ class Agent:
         dimensions first is what JS does and collapses both spaces to CSS.
         Returns (screenshot_b64_css_space, size).
         """
+        if callable(getattr(type(self.interface), "capture_screenshot_with_size", None)):
+            return await self.interface.capture_screenshot_with_size()
         screenshot_b64 = await self.interface.screenshot()
         size = await self.interface.get_size()
         dpr = float(size.get('dpr') or 1)
@@ -241,14 +317,30 @@ class Agent:
         user_prompt: str,
         screenshot_b64: str
     ) -> List[Dict[str, Any]]:
-        """
-        构建 AI 消息.
+        """Build a multimodal prompt with one screenshot or an ordered observation."""
+        def image_part(encoded):
+            mime = "png" if encoded.startswith("iVBOR") else "jpeg"
+            return {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/{mime};base64,{encoded}", "detail": "high"},
+            }
 
-        截图固定用 `image/jpeg` MIME:`WebPage.screenshot()` 已改为 JPEG q=90
-        (对齐 JS base-page.ts).如果未来有调用方塞 PNG 进来,OpenAI / 主流 VL
-        API 对 MIME 不严格,JPEG 声明下传 PNG 数据通常也能解;严格场景可加
-        sniff/switch.
-        """
+        frames = getattr(self, "_observed_frames", ())
+        if frames:
+            content = []
+            for index, (captured_at, image, _) in enumerate(frames, 1):
+                elapsed = captured_at - frames[0][0]
+                content.extend((
+                    {"type": "text", "text": f"Frame {index}, {elapsed} ms from observation start."},
+                    image_part(image),
+                ))
+            user_prompt = (
+                "Frames are ordered from earliest to latest. Use the latest frame for the current "
+                "state and the full sequence for events.\n" + user_prompt
+            )
+        else:
+            content = [image_part(screenshot_b64)]
+        content.append({"type": "text", "text": user_prompt})
         return [
             {
                 "role": "system",
@@ -256,19 +348,7 @@ class Agent:
             },
             {
                 "role": "user",
-                "content": [
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:image/jpeg;base64,{screenshot_b64}",
-                            "detail": "high",
-                        }
-                    },
-                    {
-                        "type": "text",
-                        "text": user_prompt
-                    }
-                ]
+                "content": content,
             }
         ]
 
@@ -286,8 +366,10 @@ class Agent:
         - 其他: 使用 httpx 直接请求（OpenAI 兼容协议）
         """
         config = self._get_model_config(intent)
+        if config.model_family == "jev":
+            raise ValueError(f"System One requires a Jev-specific workflow for {intent}")
 
-        if config.model_family == 'gemini':
+        if config.model_family == 'gemini' and config.protocol is None:
             return self._call_with_gemini_sdk(config, messages)
         if config.model_family == 'claude':
             return self._call_with_anthropic_sdk(config, messages)
@@ -304,17 +386,26 @@ class Agent:
         底层 SDK / httpx 客户端与重试 sleep 都是同步的, 直接在 async 方法里
         调用会把整个 loop 挂住数秒到数十秒(多 Agent / 嵌入 web 服务时致命).
         """
-        return await asyncio.to_thread(
+        started = time.perf_counter()
+        step = self.session_recorder.current_step if self.session_recorder else None
+        result = await asyncio.to_thread(
             self._call_ai_with_config, messages, intent
         )
+        if result.get("usage") is not None:
+            config = self._get_model_config(intent)
+            self._metrics.add(result["usage"], config.model_name, intent, (time.perf_counter() - started) * 1000)
+            if step:
+                step.ai_intent = intent
+                step.ai_model = config.model_name
+        return result
 
-    def _native_retry(
+    def _request_with_retry(
         self,
         config: ModelConfig,
         do_call: "Any",
     ) -> dict[str, Any]:
         """
-        Run a native-SDK (Gemini/Anthropic) call with JS-style retry.
+        Run a model request with the selected slot's retry policy.
 
         对齐 JS service-caller 的非流式重试: 最多 retry_count+1 次, 每次间隔
         retry_interval 毫秒, 任意异常都重试(含 do_call 抛的 'empty content').
@@ -329,12 +420,43 @@ class Agent:
             except Exception as e:
                 last_exc = e
                 logger.error(
-                    f"Native AI call attempt {i}/{attempts} failed: {e}"
+                    f"AI call attempt {i}/{attempts} failed: {e}"
                 )
                 if i < attempts:
                     _t.sleep((config.retry_interval or 0) / 1000)
         assert last_exc is not None
         raise last_exc
+
+    async def _call_system_one(self, config, state, images, questions):
+        from ..ai_model.system_one import call_system_one
+
+        started = time.perf_counter()
+        result = await asyncio.to_thread(
+            self._request_with_retry, config,
+            lambda: call_system_one(config, state, images, questions),
+        )
+        if result.get("usage") is not None:
+            self._metrics.add(
+                result["usage"], config.model_name, config.intent,
+                (time.perf_counter() - started) * 1000,
+            )
+        return result
+
+    async def _jev_boolean(self, config, statement, image, context):
+        observations = getattr(self, "_observed_frames", ())
+        images = {f"frame_{index}": frame[1] for index, frame in enumerate(observations)}
+        images = images or {"frame_0": image}
+        state = {"statement": statement, "frames": [f"`{name}`" for name in images], "references": []}
+        if context:
+            state["context"] = context
+        result = await self._call_system_one(
+            config, state, images,
+            {"result": {"type": "noul", "instructions": "Is `statement` true? Use the latest screenshot for current state and all `frames` for events."}},
+        )
+        probability = result["answers"]["result"].get("noul")
+        if type(probability) not in (int, float) or not 0 <= probability <= 1:
+            raise ValueError("Invalid Jev Boolean probability")
+        return probability >= 0.5, result
 
     def _call_with_anthropic_sdk(
         self,
@@ -366,6 +488,8 @@ class Agent:
         if base_url:
             client_kwargs["base_url"] = base_url
 
+        if config.timeout is not None:
+            client_kwargs["timeout"] = config.timeout / 1000
         client = anthropic.Anthropic(**client_kwargs)
 
         system_text, anthropic_messages = self._convert_messages_to_anthropic(messages)
@@ -415,7 +539,7 @@ class Agent:
 
             return {"content": content, "usage": usage, "raw_response": response}
 
-        return self._native_retry(config, _do_call)
+        return self._request_with_retry(config, _do_call)
 
     def _convert_messages_to_anthropic(
         self,
@@ -507,7 +631,7 @@ class Agent:
 
         client = genai.Client(
             api_key=config.openai_api_key,
-            http_options=HttpOptions(base_url=base_url),
+            http_options=HttpOptions(base_url=base_url, timeout=config.timeout),
         )
 
         # 将 OpenAI 格式的 messages 转换为 Gemini (system_instruction, contents)
@@ -548,7 +672,7 @@ class Agent:
 
             return {"content": content, "usage": usage, "raw_response": None}
 
-        return self._native_retry(config, _do_call)
+        return self._request_with_retry(config, _do_call)
 
     def _convert_messages_to_gemini_contents(
         self,
@@ -614,35 +738,50 @@ class Agent:
         适用于：豆包、千问等 OpenAI 兼容 API
         """
         import httpx
+        from ..ai_model.openai_transport import parse_responses, read_openai_stream, responses_input
 
         base = (config.openai_base_url or "").rstrip("/")
         if not base:
             raise ValueError("MIDSCENE_MODEL_BASE_URL is required")
         import re as _re
+        use_responses = config.protocol == "openai-responses"
+        resource = "responses" if use_responses else "chat/completions"
         if _re.search(r'/v\d+[a-z]*$', base):
-            url = f"{base}/chat/completions"
+            url = f"{base}/{resource}"
         else:
-            url = f"{base}/v1/chat/completions"
+            url = f"{base}/v1/{resource}"
         
         logger.debug(f"Request URL: {url}")
 
         # 构造请求头
         headers = {
-            "Authorization": f"Bearer {config.openai_api_key}",
             "Content-Type": "application/json",
         }
+        if config.openai_api_key:
+            headers["Authorization"] = f"Bearer {config.openai_api_key}"
+        extra_config = config.openai_extra_config or {}
+        if isinstance(extra_config, dict):
+            custom_headers = (
+                extra_config.get("defaultHeaders") or extra_config.get("extra_headers")
+                or extra_config.get("extraHeaders") or {}
+            )
+            if isinstance(custom_headers, dict):
+                headers.update(custom_headers)
 
         # 构造请求体
         data: dict[str, Any] = {
             "model": config.model_name,
-            "messages": messages,
         }
+        if use_responses:
+            data["input"] = responses_input(messages)
+        else:
+            data["messages"] = messages
         # 对齐 JS: 仅在配置了 MIDSCENE_MODEL_MAX_TOKENS / OPENAI_MAX_TOKENS 时
         # 才发送 max_tokens; 否则省略, 由 provider 用其默认(较大)上限, 避免
         # 把大响应硬截断成 4096 → 不完整 JSON → 解析失败.
         _max_tokens = get_configured_max_tokens()
         if _max_tokens is not None:
-            data["max_tokens"] = _max_tokens
+            data["max_output_tokens" if use_responses else "max_tokens"] = _max_tokens
 
         # temperature 仅在非零时设置（有些 API 不支持）
         if config.temperature is not None and config.temperature > 0:
@@ -661,9 +800,22 @@ class Agent:
             family = config.model_family
             if family == "qwen2.5-vl":
                 data["vl_high_resolution_images"] = True
+            if family in ("qwen3", "qwen3.5", "qwen3.6", "qwen4") and not use_responses:
+                enabled = config.reasoning_enabled
+                if enabled is None:
+                    enabled = bool(_resolve_deep_think(None))
+                if enabled != "default":
+                    if base == "https://openrouter.ai/api/v1":
+                        data["reasoning"] = {"enabled": enabled}
+                    else:
+                        data["enable_thinking"] = enabled
+                        if enabled and config.reasoning_budget is not None:
+                            data["thinking_budget"] = config.reasoning_budget
+                if family == "qwen4" and config.intent == INTENT_LOCATE:
+                    data["response_format"] = {"type": "json_object"}
             _apply_family_specific_params(data, family)  # auto-glm top_p 等(顶层)
             _dt = _resolve_deep_think(None)  # 读 MIDSCENE_FORCE_DEEP_THINK
-            if _dt is not None:
+            if _dt is not None and config.reasoning_enabled is None and not use_responses:
                 _apply_deep_think_params(data, family, _dt)
             # helper 把参数放进 data["extra_body"](为 OpenAI SDK 设计); httpx
             # 发裸 body, 这里展平到顶层(等价 SDK 把 extra_body 合进 body)。
@@ -673,95 +825,58 @@ class Agent:
         except Exception as exc:  # pragma: no cover - 不让参数整形阻断调用
             logger.debug(f"family/deep_think param shaping skipped: {exc}")
 
-        # 发送请求(带重试机制,处理中转服务临时不可用)
-        # 可重试:429/5xx + 传输层 ConnectError/ReadTimeout/ReadError(M7)
-        retryable_status_codes = {429, 500, 502, 503, 504}
-        max_retries = 3
-        last_response: Optional["httpx.Response"] = None
-        last_exc: Optional[Exception] = None
+        if config.reasoning_effort:
+            if use_responses:
+                data["reasoning"] = {"effort": config.reasoning_effort}
+            elif config.model_family in ("gpt-5", "gpt-6", "step", "deepseek", "kimi3"):
+                data["reasoning_effort"] = config.reasoning_effort
+        if config.response_format == "none":
+            data.pop("response_format", None)
+        if config.extra_body:
+            data.update(config.extra_body)
+        if config.stream_mode == "stream":
+            data["stream"] = True
+            if not use_responses:
+                data.setdefault("stream_options", {"include_usage": True})
 
-        import time as _time
-        for attempt in range(max_retries + 1):
-            try:
-                with httpx.Client(
-                    trust_env=False,
-                    timeout=config.timeout or 120
-                ) as client:
-                    last_response = client.post(url, headers=headers, json=data)
-                last_exc = None
-            except (
-                httpx.ConnectError,
-                httpx.ReadTimeout,
-                httpx.ReadError,
-                httpx.RemoteProtocolError,
-            ) as exc:
-                last_exc = exc
-                last_response = None
-                if attempt < max_retries:
-                    wait_time = 2 ** attempt
-                    logger.warning(
-                        f"Network error ({type(exc).__name__}: {exc}), "
-                        f"retrying in {wait_time}s "
-                        f"(attempt {attempt + 1}/{max_retries})..."
-                    )
-                    _time.sleep(wait_time)
-                    continue
-                break
+        timeout = config.timeout / 1000 if config.timeout is not None else 120
+        client_options = {}
+        if proxy := (config.socks_proxy or config.http_proxy):
+            # httpx 0.25.x uses the plural constructor option.
+            major, minor, *_ = (int(part) for part in httpx.__version__.split("."))
+            client_options["proxies" if (major, minor) < (0, 26) else "proxy"] = proxy
 
-            if last_response.status_code == 200:
-                break
-
-            if last_response.status_code in retryable_status_codes and attempt < max_retries:
-                wait_time = 2 ** attempt
-                logger.warning(
-                    f"API request failed (status {last_response.status_code}), "
-                    f"retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})... "
-                    f"body={last_response.text[:200]}"
+        def check_response(response):
+            if not response.is_success:
+                response.read()
+                raise RuntimeError(
+                    f"API request failed (status {response.status_code}): {response.text[:200]}"
                 )
-                _time.sleep(wait_time)
-                continue
-            break
 
-        if last_exc is not None and last_response is None:
-            raise RuntimeError(
-                f"API request failed (network error, {max_retries} retries exhausted): "
-                f"{type(last_exc).__name__}: {last_exc}"
-            ) from last_exc
+        with httpx.Client(trust_env=False, timeout=timeout, **client_options) as client:
+            def request():
+                if data.get("stream") is True:
+                    with client.stream("POST", url, headers=headers, json=data) as response:
+                        check_response(response)
+                        result = read_openai_stream(response.iter_lines(), use_responses=use_responses)
+                else:
+                    response = client.post(url, headers=headers, json=data)
+                    check_response(response)
+                    result = response.json()
+                if use_responses:
+                    return parse_responses(result)
+                choices = result.get("choices")
+                if not choices:
+                    raise RuntimeError("AI response contains no choices")
+                message = choices[0]["message"]
+                content = message.get("content")
+                if not content and config.model_family in (None, "qwen3-vl", "qwen3", "qwen3.5", "qwen3.6", "qwen4"):
+                    content = message.get("reasoning_content") or message.get("reasoning")
+                if not content:
+                    raise RuntimeError("empty content from AI model")
+                return {"content": content, "usage": result.get("usage"), "raw_response": result}
 
-        response = last_response
-        assert response is not None
-        if response.status_code != 200:
-            logger.error(f"API request failed: status={response.status_code}, body={response.text[:500]}")
-            raise RuntimeError(
-                f"API request failed (status {response.status_code}): {response.text[:200]}"
-            )
-
-        result = response.json()
-
-        # 提取响应内容（OpenAI 格式）。部分 OpenAI 兼容端点在过滤/工具调用
-        # 场景会返回 content==null —— 规整为 ""(与 Gemini/Anthropic 原生路径
-        # 一致, 且避免 None 流到 safe_parse_json 抛 TypeError)。
-        try:
-            content = result["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError):
-            content = None
-        if content is None:
-            content = ""
-
-        # 提取 usage 信息
-        usage = None
-        if "usage" in result:
-            usage = {
-                "prompt_tokens": result["usage"].get("prompt_tokens"),
-                "completion_tokens": result["usage"].get("completion_tokens"),
-                "total_tokens": result["usage"].get("total_tokens"),
-            }
-
-        return {
-            "content": content,
-            "usage": usage,
-            "raw_response": result
-        }
+            return self._request_with_retry(config, request)
 
     def _should_deep_think(self, deep_think: bool) -> bool:
         """deep_think 显式开,或环境变量 MIDSCENE_FORCE_DEEP_THINK 开。"""
@@ -820,7 +935,7 @@ class Agent:
                 screenshot_b64=screenshot_b64,
             )
             start = time.time()
-            result = await self._call_ai_with_config_async(messages, INTENT_INSIGHT)
+            result = await self._call_ai_with_config_async(messages, INTENT_LOCATE)
             self._record_locate_ai_call(result, config, (time.time() - start) * 1000)
 
             parsed = parse_section_locator_response(result["content"])
@@ -866,7 +981,7 @@ class Agent:
     async def _locate_element_in_image(
         self, prompt: str, image_b64: str, coord_w: int, coord_h: int,
         offset_x: int, offset_y: int, cropped: bool,
-        model_family: Optional[str], config: "ModelConfig",
+        model_family: Optional[str], config: "ModelConfig", *, strict_response: bool = False,
     ):
         """在给定图像(全图或 deepThink 裁剪图)上定位元素。
 
@@ -890,6 +1005,21 @@ class Agent:
             safe_parse_json,
         )
 
+        from ..ai_model.locate_coordinates import LOCATE_FIELDS, parse_family_location
+
+        if model_family == "jev":
+            started = time.perf_counter()
+            result = await self._call_system_one(
+                config, {"target": prompt, "references": []}, {"screenshot": image_b64},
+                {"target": {"type": "box", "instructions": "The single target described in `target`, in `screenshot`."}},
+            )
+            self._record_locate_ai_call(result, config, (time.perf_counter() - started) * 1000)
+            box = result["answers"]["target"]["box"]
+            return pixel_location(
+                [box["left"], box["top"], box["right"], box["bottom"]], coord_w, coord_h,
+                normalized_by=1, offset=(offset_x, offset_y), half_open=True, rounding=False,
+            )
+
         use_auto_glm = is_auto_glm(model_family)
         if use_auto_glm:
             messages = self._build_messages(
@@ -900,48 +1030,86 @@ class Agent:
         else:
             messages = self._build_messages(
                 system_prompt=system_prompt_to_locate_element(model_family),
-                user_prompt=find_element_prompt(prompt),
+                user_prompt=(
+                    f"Locate the center point of the following UI element: {prompt}"
+                    if model_family == "deepseek" else find_element_prompt(prompt)
+                ),
                 screenshot_b64=image_b64,
             )
 
         start = time.time()
-        result = await self._call_ai_with_config_async(messages, INTENT_INSIGHT)
+        result = await self._call_ai_with_config_async(messages, INTENT_LOCATE)
         elapsed_ms = (time.time() - start) * 1000
         self._record_locate_ai_call(result, config, elapsed_ms)
         logger.info(f"AI locate completed: {elapsed_ms:.0f}ms")
 
-        def _fail(msg: str):
+        def _fail(msg: str, *, refusal: bool = False):
             logger.warning(f"AI locate failed: {msg}")
             if self.recorder:
                 self.recorder.finish_task(status="failed", error=ValueError(msg))
             if self.session_recorder:
                 self.session_recorder.fail_step(msg)
+            if strict_response and not refusal:
+                raise ValueError(msg)
             return None
+
+        def point_result(px, py):
+            center = (
+                max(0, min(px, coord_w - 1)) + offset_x,
+                max(0, min(py, coord_h - 1)) + offset_y,
+            )
+            return {
+                "left": max(0, center[0] - 3.5), "top": max(0, center[1] - 3.5),
+                "width": 8, "height": 8,
+            }, center
 
         if use_auto_glm:
             parsed = parse_auto_glm_locate_response(result["content"])
             coords = parsed.get("coordinates")
             if not coords:
                 return _fail(
-                    parsed.get("error") or "auto-glm locate returned no coordinates"
+                    parsed.get("error") or "auto-glm locate returned no coordinates",
+                    refusal=result["content"].lstrip().startswith('finish('),
                 )
             px = js_round(coords["x"] * coord_w / AUTO_GLM_COORDINATE_MAX)
             py = js_round(coords["y"] * coord_h / AUTO_GLM_COORDINATE_MAX)
-            x1, y1 = max(px - 5, 0), max(py - 5, 0)
-            x2, y2 = min(px + 5, coord_w), min(py + 5, coord_h)
-            left, top = x1 + offset_x, y1 + offset_y
-            rect = {
-                "left": float(left), "top": float(top),
-                "width": float(x2 - x1), "height": float(y2 - y1),
-                "right": float(left + (x2 - x1)),
-                "bottom": float(top + (y2 - y1)),
-            }
-            return rect, calculate_center(rect)
+            return point_result(px, py)
 
         # 标准 bbox JSON 分支
         json_text = extract_json_from_code_block(result["content"])
-        response_data = safe_parse_json(json_text)
-        if not response_data or "bbox" not in response_data:
+        response_data = safe_parse_json(json_text) if model_family != "deepseek" else None
+        if model_family in LOCATE_FIELDS or model_family == "deepseek":
+            try:
+                return parse_family_location(
+                    model_family, result["content"], response_data, coord_w, coord_h, (offset_x, offset_y)
+                )
+            except ValueError as exc:
+                aliases = LOCATE_FIELDS.get(model_family, (None, ()))[1]
+                refused = isinstance(response_data, dict) and any(
+                    response_data.get(key) == [] for key in aliases
+                )
+                return _fail(str(exc), refusal=refused)
+        if model_family in ("qwen2.5-vl", "qwen3-vl", "qwen3", "qwen3.5", "qwen3.6", "qwen4"):
+            if isinstance(response_data, list) and len(response_data) == 1 and model_family in ("qwen3", "qwen3.5", "qwen3.6", "qwen4"):
+                response_data = response_data[0]
+            if not isinstance(response_data, dict):
+                return _fail("Expected a Qwen location object")
+            if model_family == "qwen4":
+                values = response_data.get("point", response_data.get("point_2d"))
+                lengths = (2,)
+            else:
+                values = response_data.get("bbox_2d", response_data.get("bbox"))
+                lengths = (2, 4) if model_family == "qwen2.5-vl" else (4,)
+            if model_family == "qwen2.5-vl" and isinstance(values, list) and values and isinstance(values[0], list):
+                values = values[0]
+            if not isinstance(values, list) or len(values) not in lengths:
+                return _fail(f"Invalid Qwen location: {values}", refusal=values == [])
+            try:
+                return pixel_location(values, coord_w, coord_h, offset=(offset_x, offset_y),
+                                      normalized_by=None if model_family == "qwen2.5-vl" else 1000)
+            except ValueError as exc:
+                return _fail(str(exc))
+        if not isinstance(response_data, dict) or "bbox" not in response_data:
             # 模型按约定返回 {"bbox": [], "errors": [...]} 时带出"为什么没找到"
             errs = response_data.get("errors") if isinstance(response_data, dict) else None
             return _fail(
@@ -951,8 +1119,12 @@ class Agent:
             )
         bbox = response_data["bbox"]
         if not bbox or (isinstance(bbox, list) and len(bbox) < 2):
-            return _fail(f"Invalid bbox: {bbox}")
+            return _fail(f"Invalid bbox: {bbox}", refusal=bbox == [])
         try:
+            if isinstance(bbox, list) and len(bbox) == 2:
+                if model_family in ("doubao-vision", "doubao-seed"):
+                    return point_result(js_round(bbox[0] * coord_w / 1000),
+                                        js_round(bbox[1] * coord_h / 1000))
             if cropped:
                 # 裁剪图坐标 → 全图坐标(offset 加在 left/top)
                 rect = adapt_bbox_to_rect(
@@ -974,6 +1146,8 @@ class Agent:
         prompt: str,
         use_cache: bool = True,
         deep_think: bool = False,
+        *, deep_locate: bool | None = None, context: str | None = None,
+        strict_response: bool = False,
     ) -> Optional[LocateResultElement]:
         """
         使用 AI 定位页面元素
@@ -984,15 +1158,20 @@ class Agent:
             deep_think: 两段式 section-zoom 定位 —— 先粗定位一个 section、裁剪放大
                 那块图、再在裁剪图里精定位、坐标加偏移映射回全图(密集页面更准)。
                 也可由环境变量 ``MIDSCENE_FORCE_DEEP_THINK`` 触发。
+            strict_response: 模型返回无效格式时抛出异常，供基准区分解析失败与拒识。
 
         Returns:
             定位结果或 None
         """
+        if deep_locate is None:
+            deep_locate = _act_deep_locate.get()
         logger.info(f"AI Locate: '{prompt}'")
 
         # 开始记录步骤（SessionRecorder）
         if self.session_recorder:
-            self.session_recorder.start_step("locate", prompt)
+            step = self.session_recorder.start_step("locate", prompt)
+            if step:
+                step.user_context = self._context("aiLocate", context)
 
         # 开始记录任务（旧版兼容）
         if self.recorder:
@@ -1002,9 +1181,10 @@ class Agent:
         # 命中但 XPath 失效时记住匹配项, AI 重定位成功后原地更新该记录
         # (对齐 JS updateOrAppendCacheRecord), 而不是追加新记录让坏记录
         # 永远排在前面、缓存文件跨运行膨胀.
+        locate_prompt = with_context(prompt, self._context("aiLocate", context), locate=True)
         matched_locate_cache = None
         if use_cache and self.task_cache:
-            cache_result = self.task_cache.match_locate_cache(prompt)
+            cache_result = self.task_cache.match_locate_cache(locate_prompt)
             if cache_result:
                 matched_locate_cache = cache_result
                 logger.info(f"Cache hit for locate: '{prompt}'")
@@ -1088,6 +1268,9 @@ class Agent:
                                     pass
                                 self.session_recorder.complete_step("success (cached)")
 
+                            hits = _action_cache_hits.get()
+                            if hits is not None:
+                                hits.append(cache_result)
                             return element
                         else:
                             # XPath 找不到元素，可能页面结构变化，需要重新 AI 定位
@@ -1106,7 +1289,7 @@ class Agent:
             self.recorder.record_screenshot(screenshot_item, timing="before")
 
         # 获取模型配置
-        config = self._get_model_config(INTENT_INSIGHT)
+        config = self._get_model_config(INTENT_LOCATE)
         model_family = self._resolve_model_family(config)
         img_width = int(size.get('width', 1280))
         img_height = int(size.get('height', 800))
@@ -1119,12 +1302,13 @@ class Agent:
         coord_w, coord_h = img_width, img_height
         offset_x, offset_y, cropped = 0, 0, False
         if (
-            self._should_deep_think(deep_think)
+            (deep_locate if deep_locate is not None else self._should_deep_think(deep_think))
             and model_family
+            and model_family not in ("jev", "deepseek")
             and not _is_auto_glm(model_family)
         ):
             section = await self._locate_section(
-                prompt, screenshot_b64, img_width, img_height, model_family, config
+                locate_prompt, screenshot_b64, img_width, img_height, model_family, config
             )
             if section is not None:
                 locate_image, section_rect = section
@@ -1135,8 +1319,9 @@ class Agent:
                 cropped = True
 
         located = await self._locate_element_in_image(
-            prompt, locate_image, coord_w, coord_h,
+            locate_prompt, locate_image, coord_w, coord_h,
             offset_x, offset_y, cropped, model_family, config,
+            **({"strict_response": True} if strict_response else {}),
         )
         if located is None:
             return None
@@ -1190,14 +1375,10 @@ class Agent:
                 if xpaths:
                     new_record = LocateCache(
                         type="locate",
-                        prompt=prompt,
+                        prompt=locate_prompt,
                         cache={"xpaths": xpaths},
                     )
-                    if matched_locate_cache is not None:
-                        # 命中过但 XPath 失效 → 原地更新旧记录
-                        matched_locate_cache.update_fn(new_record)
-                    else:
-                        self.task_cache.append_cache(new_record)
+                    self.task_cache.save_locate(new_record, matched_locate_cache)
                     logger.debug(
                         f"Cached {len(xpaths)} XPath(s) for '{prompt}': "
                         f"{xpaths[0][:80]}..."
@@ -1224,6 +1405,7 @@ class Agent:
         max_scroll_attempts: int = 5,
         scroll_distance: int = 500,
         deep_think: bool = False,
+        *, deep_locate: bool | None = None, context: str | None = None,
     ) -> Optional[LocateResultElement]:
         """
         带滚动重试的智能元素定位（增强版，与 JS 版本对齐）
@@ -1253,7 +1435,7 @@ class Agent:
         for attempt in range(max_scroll_attempts):
             should_use_cache = use_cache and (attempt == 0)
             element = await self.ai_locate(
-                prompt, use_cache=should_use_cache, deep_think=deep_think
+                prompt, use_cache=should_use_cache, deep_think=deep_think, deep_locate=deep_locate, **self._nested_context("aiLocate", context)
             )
             
             if element:
@@ -1282,7 +1464,7 @@ class Agent:
             # 从顶部再做 2 次尝试
             for attempt in range(2):
                 element = await self.ai_locate(
-                    prompt, use_cache=False, deep_think=deep_think
+                    prompt, use_cache=False, deep_think=deep_think, deep_locate=deep_locate, **self._nested_context("aiLocate", context)
                 )
                 if element:
                     logger.info(f"Element '{prompt}' found from top on attempt {attempt + 1}")
@@ -1331,6 +1513,7 @@ class Agent:
     async def ai_click(
         self, prompt: str, enable_scroll_retry: bool = True,
         deep_think: bool = False,
+        *, deep_locate: bool | None = None, context: str | None = None,
     ) -> bool:
         """
         使用 AI 定位并点击元素
@@ -1362,10 +1545,10 @@ class Agent:
         # 🔑 使用滚动重试机制定位元素
         if enable_scroll_retry:
             element = await self.ai_locate_with_scroll_retry(
-                prompt, deep_think=deep_think
+                prompt, deep_think=deep_think, deep_locate=deep_locate, **self._nested_context("aiTap", context)
             )
         else:
-            element = await self.ai_locate(prompt, deep_think=deep_think)
+            element = await self.ai_locate(prompt, deep_think=deep_think, deep_locate=deep_locate, **self._nested_context("aiTap", context))
 
         if not element:
             logger.error(f"Cannot locate element: {prompt}")
@@ -1422,6 +1605,11 @@ class Agent:
         enable_scroll_retry: bool = True,
         mode: str = "replace",
         deep_think: bool = False,
+        *,
+        deep_locate: bool | None = None,
+        context: str | None = None,
+        input_strategy: str | None = None,
+        keyboard_type_delay: float | None = None,
     ) -> bool:
         """
         使用 AI 定位并输入文本.
@@ -1454,14 +1642,12 @@ class Agent:
             task = self.recorder.start_task("input", param={"prompt": prompt, "text": text})
 
         # 🔑 使用滚动重试机制定位元素
-        if enable_scroll_retry:
-            element = await self.ai_locate_with_scroll_retry(
-                prompt, deep_think=deep_think
-            )
-        else:
-            element = await self.ai_locate(prompt, deep_think=deep_think)
+        element = None
+        if prompt:
+            locate = self.ai_locate_with_scroll_retry if enable_scroll_retry else self.ai_locate
+            element = await locate(prompt, deep_think=deep_think, deep_locate=deep_locate, **self._nested_context("aiInput", context))
 
-        if not element:
+        if prompt and not element:
             logger.error(f"Cannot locate element: {prompt}")
             if self.recorder:
                 self.recorder.finish_task(status="failed", error=ValueError(f"Cannot locate: {prompt}"))
@@ -1472,17 +1658,8 @@ class Agent:
             return False
 
         # 点击并输入(M9: 支持 mode = replace / clear / append / typeOnly)
-        x, y = element.center
-        mode_normalised = (mode or "replace").strip().lower()
-        if mode_normalised == "clear":
-            # 只清空,不输入新内容
-            await self.interface.input_text("", x, y, clear_first=True)
-        elif mode_normalised in ("append", "typeonly"):
-            # 不清空,把 text 追加进去
-            await self.interface.input_text(text, x, y, clear_first=False)
-        else:
-            # replace (JS 默认)
-            await self.interface.input_text(text, x, y, clear_first=True)
+        x, y = element.center if element else (None, None)
+        await self._input_at(text, x, y, mode, input_strategy, keyboard_type_delay)
 
         # 获取操作后截图
         if self.session_recorder:
@@ -1500,10 +1677,22 @@ class Agent:
 
         return True
 
+    async def _input_at(self, text, x, y, mode, input_strategy=None, keyboard_type_delay=None):
+        options = {}
+        if input_strategy is not None:
+            options["input_strategy"] = input_strategy
+        if keyboard_type_delay is not None:
+            options["keyboard_type_delay"] = keyboard_type_delay
+        mode = (mode or "replace").lower()
+        await self.interface.input_text(
+            "" if mode == "clear" else text, x, y,
+            clear_first=mode not in ("append", "typeonly"), **options,
+        )
+
     async def ai_query(
         self,
         data_demand: Union[Dict[str, str], str],
-        use_cache: bool = False
+        use_cache: bool = False, *, context: str | None = None,
     ) -> Dict[str, Any]:
         """
         使用 AI 从页面提取数据
@@ -1519,7 +1708,9 @@ class Agent:
 
         # M10: 在 SessionRecorder 上开一个 query 步骤,让前/后截图都能进报告
         if self.session_recorder:
-            self.session_recorder.start_step("query", str(data_demand)[:200])
+            step = self.session_recorder.start_step("query", str(data_demand)[:200])
+            if step:
+                step.user_context = self._context("aiQuery", context)
 
         # 开始记录任务(legacy)
         if self.recorder:
@@ -1538,7 +1729,7 @@ class Agent:
         # 准备消息
         messages = self._build_messages(
             system_prompt=system_prompt_to_extract(),
-            user_prompt=extract_data_prompt(data_demand),
+            user_prompt=with_context(extract_data_prompt(data_demand), self._context("aiQuery", context)),
             screenshot_b64=screenshot_b64
         )
 
@@ -1599,6 +1790,7 @@ class Agent:
         assertion: str,
         message: str = "",
         keep_raw_response: bool = False,
+        *, context: str | None = None,
     ) -> Union[bool, Dict[str, Any]]:
         """
         使用 AI 断言页面状态.
@@ -1652,9 +1844,9 @@ class Agent:
         )
         messages = self._build_messages(
             system_prompt=system_prompt,
-            user_prompt=(
+            user_prompt=with_context(
                 "Boolean, whether the following statement is true: "
-                f"{assertion}"
+                f"{assertion}", self._context("aiAssert", context)
             ),
             screenshot_b64=screenshot_b64
         )
@@ -1662,7 +1854,13 @@ class Agent:
         # 调用 AI
         start_time = time.time()
         config = self._get_model_config(INTENT_INSIGHT)
-        result = await self._call_ai_with_config_async(messages, INTENT_INSIGHT)
+        if config.model_family == "jev":
+            value, result = await self._jev_boolean(
+                config, assertion, screenshot_b64, self._context("aiAssert", context),
+            )
+            result = {**result, "content": json.dumps({"pass": value, "thought": ""})}
+        else:
+            result = await self._call_ai_with_config_async(messages, INTENT_INSIGHT)
         elapsed_ms = (time.time() - start_time) * 1000
 
         # 记录 AI 使用信息
@@ -1756,6 +1954,7 @@ class Agent:
         task_prompt: str,
         planner_config: "ModelConfig",
         max_replan_cycles: int,
+        *, effort: str = "balance", context: str | None = None,
     ) -> List[Dict[str, Any]]:
         """默认规划器:JS XML 单动作契约 + 单动作 replan 循环。
 
@@ -1770,8 +1969,11 @@ class Agent:
         )
 
         model_family = planner_config.model_family
-        system_prompt = system_prompt_to_plan()
-        user_instruction = plan_task_prompt(task_prompt)
+        system_prompt = system_prompt_to_plan(effort=effort)
+        user_instruction = with_context(plan_task_prompt(task_prompt), context)
+        references = _planning_images.get()
+        if references:
+            user_instruction = [{"type": "text", "text": user_instruction}, *references]
 
         all_executed_actions: List[Dict[str, Any]] = []
         history: List[Dict[str, Any]] = []
@@ -1812,7 +2014,7 @@ class Agent:
             messages = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_instruction},
-                *self._snapshot_history(history, max_images=2),
+                *self._snapshot_history(history, max_images=2 if effort == "deepThink" else 1),
             ]
 
             # 3. 调用模型
@@ -1843,7 +2045,7 @@ class Agent:
 
             # 4. 解析 XML 单动作响应
             try:
-                plan = parse_planning_response(raw, model_family)
+                plan = parse_planning_response(raw, model_family, require_log=effort != "fast")
             except Exception as e:  # noqa: BLE001
                 logger.error(f"Failed to parse XML planning response: {e}")
                 logger.debug(f"Raw response: {raw[:500]}")
@@ -1985,6 +2187,8 @@ class Agent:
                     user_prompt=task_prompt + history_suffix,
                     screenshot_b64=screenshot_b64,
                 )
+            if references := _planning_images.get():
+                messages[1]["content"] = [*references, *messages[1]["content"]]
 
             start_time = time.time()
             config = self._get_model_config(INTENT_PLANNING)
@@ -2096,32 +2300,28 @@ class Agent:
         return all_executed_actions
 
     async def ai_act(
-        self,
-        task_prompt: str,
-        use_cache: bool = True
+        self, task_prompt: str, use_cache: bool = True, *, context: str | None = None,
+        deep_think: bool = False, deep_locate: bool | None = None, effort: str | None = None,
     ) -> bool:
-        """
-        使用 AI 执行复杂任务 — 完整的 plan-execute-replan 循环（带缓存）
+        """Plan and execute a task. Planning effort and two-stage location are independent."""
+        if effort is None:
+            effort = "deepThink" if deep_think else "balance"
+        if effort not in ("balance", "deepThink", "fast"):
+            raise ValueError(f"Unknown ai_act effort: {effort}")
+        from ..ai_model.auto_glm import is_auto_glm
+        from ...shared.utils import is_ui_tars
+        family = self._get_model_config(INTENT_PLANNING).model_family
+        if is_auto_glm(family) or is_ui_tars(family):
+            if effort == "fast":
+                raise ValueError(f"fast planning is not supported for {family}")
+            effort, deep_locate = "balance", False
+        token = _act_deep_locate.set(deep_locate)
+        try:
+            return await self._run_act(task_prompt, use_cache, context, effort)
+        finally:
+            _act_deep_locate.reset(token)
 
-        对应 JS 版本: agent.ts aiAct + tasks.ts runAction()
-
-        缓存机制（与 JS 版本对齐）：
-        1. 首次执行：AI 规划 → 执行 → 将动作序列保存到缓存（YAML workflow）
-        2. 后续执行：直接从缓存读取动作序列并回放（跳过 AI 调用）
-
-        核心机制：
-        1. 截图发给 AI，AI 根据当前页面状态规划动作（包括 Scroll）
-        2. 执行 AI 规划的动作序列
-        3. 如果 AI 返回 shouldContinuePlanning=true，重新截图并 replan
-        4. 循环直到任务完成或达到最大重规划次数
-
-        Args:
-            task_prompt: 任务描述（如 "点击自主声明选项的下拉选择框"）
-            use_cache: 是否使用缓存
-
-        Returns:
-            是否成功
-        """
+    async def _run_act(self, task_prompt: str, use_cache: bool, context: str | None, effort: str) -> bool:
         from ..ai_model.auto_glm import is_auto_glm
         from ...shared.utils import is_ui_tars as _is_ui_tars_family
 
@@ -2140,7 +2340,9 @@ class Agent:
 
         # 开始记录步骤
         if self.session_recorder:
-            self.session_recorder.start_step("act", task_prompt)
+            step = self.session_recorder.start_step("act", task_prompt)
+            if step:
+                step.user_context = self._context("aiAct", context)
 
         if self.recorder:
             self.recorder.start_task("act", param=task_prompt)
@@ -2152,9 +2354,10 @@ class Agent:
         # 对齐 JS agent.ts:901-907: UI-TARS / auto-GLM 规划产出的是
         # 截图绝对坐标, 不可跨次回放, 跳过 plan 缓存(读和写).
         _plan_cacheable = not (_use_ui_tars or _use_auto_glm)
+        plan_key = with_context(task_prompt, self._context("aiAct", context))
         matched_plan_cache = None  # 回放失败时记住匹配项, 新计划原地更新
         if use_cache and self.task_cache and _plan_cacheable:
-            cache_result = self.task_cache.match_plan_cache(task_prompt)
+            cache_result = self.task_cache.match_plan_cache(plan_key)
             if cache_result:
                 matched_plan_cache = cache_result
                 cached_plan = cache_result.cache_content
@@ -2209,12 +2412,13 @@ class Agent:
             # 规划循环:默认走 XML 单动作契约;UI-TARS / auto-glm 走各自的循环。
             if _use_ui_tars or _use_auto_glm:
                 all_executed_actions = await self._ai_act_legacy_loop(
-                    task_prompt, _use_ui_tars, _use_auto_glm,
+                    plan_key, _use_ui_tars, _use_auto_glm,
                     _planner_config, max_replan_cycles,
                 )
             else:
                 all_executed_actions = await self._ai_act_xml_loop(
                     task_prompt, _planner_config, max_replan_cycles,
+                    effort=effort, context=self._context("aiAct", context),
                 )
 
             # ==================== 缓存写入（与 JS 版本对齐） ====================
@@ -2229,10 +2433,12 @@ class Agent:
                 )
                 new_plan_record = PlanningCache(
                     type="plan",
-                    prompt=task_prompt,
+                    prompt=plan_key,
                     yaml_workflow=yaml_workflow
                 )
-                if matched_plan_cache is not None:
+                if not self._parse_cached_workflow(yaml_workflow):
+                    logger.debug("Skipping plan cache write for empty flow")
+                elif matched_plan_cache is not None:
                     # 命中过但回放失败 → 原地更新旧记录
                     # (对齐 JS updateOrAppendCacheRecord)
                     matched_plan_cache.update_fn(new_plan_record)
@@ -2276,25 +2482,27 @@ class Agent:
     async def ai_tap(
         self, prompt: str, enable_scroll_retry: bool = True,
         deep_think: bool = False,
+        *, deep_locate: bool | None = None, context: str | None = None,
     ) -> bool:
         """Alias of :meth:`ai_click` — matches JS ``aiTap``."""
         return await self.ai_click(
-            prompt, enable_scroll_retry=enable_scroll_retry, deep_think=deep_think
+            prompt, enable_scroll_retry=enable_scroll_retry, deep_think=deep_think, deep_locate=deep_locate, **self._nested_context("aiTap", context)
         )
 
     async def ai_hover(
         self, prompt: str, enable_scroll_retry: bool = True,
         deep_think: bool = False,
+        *, deep_locate: bool | None = None, context: str | None = None,
     ) -> bool:
         """Locate by prompt and hover over the element (JS ``aiHover``)."""
         if self.session_recorder:
             self.session_recorder.start_step("hover", prompt)
         if enable_scroll_retry:
             element = await self.ai_locate_with_scroll_retry(
-                prompt, deep_think=deep_think
+                prompt, deep_think=deep_think, deep_locate=deep_locate, **self._nested_context("aiHover", context)
             )
         else:
-            element = await self.ai_locate(prompt, deep_think=deep_think)
+            element = await self.ai_locate(prompt, deep_think=deep_think, deep_locate=deep_locate, **self._nested_context("aiHover", context))
         if not element:
             if self.session_recorder:
                 self.session_recorder.fail_step(f"Cannot locate: {prompt}")
@@ -2307,16 +2515,17 @@ class Agent:
     async def ai_right_click(
         self, prompt: str, enable_scroll_retry: bool = True,
         deep_think: bool = False,
+        *, deep_locate: bool | None = None, context: str | None = None,
     ) -> bool:
         """Right-click an element (JS ``aiRightClick``)."""
         if self.session_recorder:
             self.session_recorder.start_step("rightClick", prompt)
         if enable_scroll_retry:
             element = await self.ai_locate_with_scroll_retry(
-                prompt, deep_think=deep_think
+                prompt, deep_think=deep_think, deep_locate=deep_locate, **self._nested_context("aiRightClick", context)
             )
         else:
-            element = await self.ai_locate(prompt, deep_think=deep_think)
+            element = await self.ai_locate(prompt, deep_think=deep_think, deep_locate=deep_locate, **self._nested_context("aiRightClick", context))
         if not element:
             if self.session_recorder:
                 self.session_recorder.fail_step(f"Cannot locate: {prompt}")
@@ -2333,16 +2542,17 @@ class Agent:
     async def ai_double_click(
         self, prompt: str, enable_scroll_retry: bool = True,
         deep_think: bool = False,
+        *, deep_locate: bool | None = None, context: str | None = None,
     ) -> bool:
         """Double-click an element (JS ``aiDoubleClick``)."""
         if self.session_recorder:
             self.session_recorder.start_step("doubleClick", prompt)
         if enable_scroll_retry:
             element = await self.ai_locate_with_scroll_retry(
-                prompt, deep_think=deep_think
+                prompt, deep_think=deep_think, deep_locate=deep_locate, **self._nested_context("aiDoubleClick", context)
             )
         else:
-            element = await self.ai_locate(prompt, deep_think=deep_think)
+            element = await self.ai_locate(prompt, deep_think=deep_think, deep_locate=deep_locate, **self._nested_context("aiDoubleClick", context))
         if not element:
             if self.session_recorder:
                 self.session_recorder.fail_step(f"Cannot locate: {prompt}")
@@ -2380,7 +2590,7 @@ class Agent:
 
     async def ai_boolean(
         self,
-        question: str,
+        question: str, *, context: str | None = None,
     ) -> bool:
         """
         Ask the model a yes/no question about the current page (JS ``aiBoolean``).
@@ -2388,10 +2598,22 @@ class Agent:
         Thin wrapper over :meth:`ai_query` that constrains the output to a
         single boolean field and returns the Python ``bool`` directly.
         """
+        config = None
+        if hasattr(self, "model_config_manager"):
+            try:
+                config = self._get_model_config(INTENT_INSIGHT)
+            except ValueError:
+                pass
+        if config is not None and config.model_family == "jev":
+            screenshot, _ = await self._capture_ai_screenshot()
+            value, _ = await self._jev_boolean(
+                config, question, screenshot, self._context("aiBoolean", context)
+            )
+            return value
         # demand 用 `result` 键 + 首字母大写类型前缀(对齐 JS createTypeQueryTask
         # `{result: "Boolean, <q>"}`,也与 extractor 系统 prompt 里的示例一致 ——
         # 之前用 `value` 键会和 prompt 示例自相矛盾,模型回 `result` 时取不到值)。
-        parsed = await self.ai_query({"result": f"Boolean, {question}"})
+        parsed = await self.ai_query({"result": f"Boolean, {question}"}, **self._nested_context("aiBoolean", context))
         val = parsed.get("data", {}).get("result") if isinstance(parsed, dict) else None
         if isinstance(val, bool):
             return val
@@ -2399,9 +2621,9 @@ class Agent:
             return val.strip().lower() in ("true", "yes", "1", "是", "对")
         return bool(val)
 
-    async def ai_number(self, question: str) -> Optional[float]:
+    async def ai_number(self, question: str, *, context: str | None = None) -> Optional[float]:
         """Ask for a numeric answer (JS ``aiNumber``). Returns float or None."""
-        parsed = await self.ai_query({"result": f"Number, {question}"})
+        parsed = await self.ai_query({"result": f"Number, {question}"}, **self._nested_context("aiNumber", context))
         val = parsed.get("data", {}).get("result") if isinstance(parsed, dict) else None
         if isinstance(val, (int, float)):
             return float(val)
@@ -2412,15 +2634,15 @@ class Agent:
                 return None
         return None
 
-    async def ai_string(self, question: str) -> Optional[str]:
+    async def ai_string(self, question: str, *, context: str | None = None) -> Optional[str]:
         """Ask for a string answer (JS ``aiString``). Returns str or None."""
-        parsed = await self.ai_query({"result": f"String, {question}"})
+        parsed = await self.ai_query({"result": f"String, {question}"}, **self._nested_context("aiString", context))
         val = parsed.get("data", {}).get("result") if isinstance(parsed, dict) else None
         if val is None:
             return None
         return str(val)
 
-    async def ai_ask(self, question: str) -> str:
+    async def ai_ask(self, question: str, *, context: str | None = None) -> str:
         """
         Free-form Q&A about the page (JS ``aiAsk``).
 
@@ -2441,7 +2663,7 @@ class Agent:
         )
         messages = self._build_messages(
             system_prompt=system_prompt,
-            user_prompt=question,
+            user_prompt=with_context(question, self._context("aiAsk", context)),
             screenshot_b64=screenshot_b64,
         )
 
@@ -2678,6 +2900,20 @@ class Agent:
             return False
 
     async def _execute_planned_action(
+        self, action_type: str, param: Dict[str, Any]
+    ) -> bool:
+        hits = []
+        token = _action_cache_hits.set(hits)
+        try:
+            success = await self._dispatch_planned_action(action_type, param)
+            if not success and hits and self.task_cache:
+                for hit in hits:
+                    self.task_cache.reject_locate_hit(hit)
+            return success
+        finally:
+            _action_cache_hits.reset(token)
+
+    async def _dispatch_planned_action(
         self,
         action_type: str,
         param: Dict[str, Any]
@@ -2835,18 +3071,17 @@ class Agent:
                 if value is None:
                     logger.warning("Input action missing value")
                     return False
-                if center is not None:
-                    await self.interface.input_text(
-                        value, center[0], center[1], clear_first=True
-                    )
-                    return True
                 prompt = _extract_prompt(param)
-                if not prompt:
-                    # UI-TARS 的 type 可能没有 locate(直接对焦点元素输入),
-                    # 回落到不带坐标的输入(依赖当前焦点)
-                    await self.interface.input_text(value, clear_first=False)
+                options = {
+                    "input_strategy": param.get("inputStrategy"),
+                    "keyboard_type_delay": param.get("keyboardTypeDelay"),
+                }
+                if center is not None or not prompt:
+                    x, y = center or (None, None)
+                    mode = param.get("mode", "typeOnly" if not center and action_upper in ("Type", "type") else "replace")
+                    await self._input_at(value, x, y, mode, **options)
                     return True
-                return await self.ai_input(prompt, value)
+                return await self.ai_input(prompt, value, mode=param.get("mode", "replace"), **options)
 
             elif action_upper in ("Hover", "hover"):
                 center = _extract_center(param)
@@ -2991,6 +3226,7 @@ class Agent:
         timeout_ms: Optional[int] = None,
         check_interval_ms: Optional[int] = None,
         *,
+        context: str | None = None,
         # 兼容旧签名(秒)
         timeout: Optional[float] = None,
         interval: Optional[float] = None,
@@ -3045,7 +3281,7 @@ class Agent:
             check_start = time.time()
             try:
                 # keep_raw_response:断言失败不抛 —— 只有 AI 调用真正出错才抛
-                result = await self.ai_assert(assertion, keep_raw_response=True)
+                result = await self.ai_assert(assertion, keep_raw_response=True, **self._nested_context("aiWaitFor", context))
             except AssertionError:
                 # 理论上 keep_raw_response=True 不会抛 AssertionError,但保底
                 await asyncio.sleep(min(interval_sec, max(remaining, 0)))
@@ -3085,7 +3321,7 @@ class Agent:
         direction: str = "down",
         distance: int | None = None,
         scroll_type: str = "singleAction",
-        locate_prompt: Optional[str] = None
+        locate_prompt: Optional[str] = None, *, context: str | None = None,
     ) -> bool:
         """
         AI 滚动操作
@@ -3119,7 +3355,7 @@ class Agent:
             # 如果指定了元素，先定位到元素
             starting_point: tuple[float, float] | None = None
             if locate_prompt:
-                element = await self.ai_locate(locate_prompt)
+                element = await self.ai_locate(locate_prompt, **self._nested_context("aiScroll", context))
                 if element:
                     starting_point = (element.center[0], element.center[1])
 
@@ -3245,6 +3481,95 @@ class Agent:
             return self.task_cache.get_stats()
         return None
 
+    async def ai(self, prompt: str, **options) -> bool:
+        return await self.ai_act(prompt, **options)
+
+    async def ai_action(self, prompt: str, **options) -> bool:
+        return await self.ai_act(prompt, **options)
+
+    async def get_ui_context(self):
+        from ..types import UIContext
+
+        screenshot, size = await self._capture_ai_screenshot()
+        return UIContext(ScreenshotItem(screenshot), size, self._frozen_frame is not None)
+
+    async def evaluate_javascript(self, script: str):
+        evaluate = getattr(self.interface, "evaluate_javascript", None)
+        if evaluate is None:
+            raise RuntimeError("JavaScript evaluation is unavailable for this device")
+        return await evaluate(script)
+
+    def get_action_space(self) -> list[dict]:
+        actions = getattr(self.interface, "action_space", None)
+        return actions() if callable(actions) else []
+
+    async def call_action_in_action_space(self, name: str, params: dict | None = None):
+        action = next((item for item in self.get_action_space() if item["name"] == name), None)
+        if action is None:
+            raise ValueError(f"Action {name!r} is unavailable on this device")
+        params = dict(params or {})
+        if action.get("primitive"):
+            return await self.interface.call_primitive(name, **params)
+        properties = action.get("params", {}).get("properties", {})
+        for key, schema in properties.items():
+            if schema.get("x-midscene-locate") and isinstance(params.get(key), str):
+                element = await self.ai_locate(params[key])
+                if not element:
+                    raise ValueError(f"Could not locate {params[key]!r} for {name}")
+                params[key] = {
+                    "description": element.description, "center": element.center, "rect": element.rect,
+                }
+        return await self.interface.call_action(name, params)
+
+    async def sleep(self, duration_ms: float) -> None:
+        await asyncio.sleep(duration_ms / 1000)
+
+    async def run_yaml(self, content: str) -> dict:
+        from ...cli.player import ScriptPlayer
+        from ...cli.yaml_script import parse_yaml_script
+
+        player = ScriptPlayer(parse_yaml_script(content, "yaml"), "yaml", int(time.time() * 1000))
+        platform = "web" if self.driver_type in ("playwright", "web") else self.driver_type
+        await player.run_with_agent(self, platform)
+        if player.status == "error":
+            errors = "\n".join(
+                f"task - {task.name}: {task.error}" for task in player.task_status_list if task.error
+            )
+            raise RuntimeError(f"Error(s) occurred in running yaml script:\n{errors}")
+        return {"result": player.result}
+
+    async def run_gherkin_scenario(self, scenario: str, *, context=None, **options) -> None:
+        from .gherkin import run_gherkin_scenario
+
+        await run_gherkin_scenario(self, scenario, context=context, **options)
+
+    async def run_markdown(self, path, **options) -> bool:
+        from .markdown import load_markdown
+
+        prompt, references = await load_markdown(path)
+        if not references:
+            return await self.ai_act(prompt, **options)
+        options["use_cache"] = False
+        token = _planning_images.set(references)
+        try:
+            return await self.ai_act(prompt, **options)
+        finally:
+            _planning_images.reset(token)
+
+    async def destroy(self) -> None:
+        """Finalize the report and release the device owned by this Agent."""
+        if getattr(self, "_destroyed", False):
+            return
+        try:
+            if self._active_observer:
+                await self._active_observer.dispose()
+            self.finish()
+        finally:
+            destroy = getattr(self.interface, "destroy", None)
+            if callable(destroy):
+                await destroy()
+            self._destroyed = True
+
     def flush_cache(self, clean_unused: bool = False) -> None:
         """把缓存落盘(对齐 JS ``agent.flushCache({cleanUnused})``)。
 
@@ -3290,6 +3615,8 @@ class Agent:
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         """异步上下文管理器退出 - 自动保存报告"""
+        if self._active_observer:
+            await self._active_observer.dispose()
         if exc_type and self.session_recorder:
             # 如果有异常，标记当前步骤失败
             if self.session_recorder.current_step:

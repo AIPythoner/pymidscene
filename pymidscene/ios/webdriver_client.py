@@ -18,6 +18,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import math
+import re
 from typing import Any, Optional
 
 from ..shared.logger import logger
@@ -118,10 +120,10 @@ class IOSWebDriverClient(WebDriverClient):
             {"name": "home"},
         )
 
-    async def app_switcher(self) -> None:
+    async def app_switcher(self, display_id: int | None = None) -> None:
         """慢速上滑触发多任务. 对齐 JS `appSwitcher`."""
         self.ensure_session()
-        size = await self.get_window_size()
+        size = await self.get_display_size(display_id)
         cx = size["width"] // 2
         start_y = size["height"] - 5
         end_y = size["height"] // 2
@@ -358,6 +360,64 @@ class IOSWebDriverClient(WebDriverClient):
     # 屏幕信息
     # ------------------------------------------------------------------
 
+    async def _apply_settings(self, settings: dict) -> None:
+        session = self.ensure_session()
+        response = await self.make_request(
+            "POST", f"/session/{session}/appium/settings", {"settings": settings}
+        )
+        applied = response.get("value") if isinstance(response, dict) else None
+        if not isinstance(applied, dict) or any(
+            type(applied.get(key)) is not type(value) or applied[key] != value
+            for key, value in settings.items()
+        ):
+            raise WebDriverError(f"WebDriverAgent did not apply settings: {settings}")
+
+    async def select_display(self, display_id: int) -> None:
+        await self._apply_settings({"currentDisplayId": display_id, "enforceCustomSnapshots": True})
+
+    async def set_default_active_application(self, bundle_id: str) -> None:
+        await self._apply_settings({"defaultActiveApplication": bundle_id})
+
+    async def get_display_size(self, display_id: int | None = None) -> dict:
+        session = self.ensure_session()
+        try:
+            response = await self.make_request("GET", f"/session/{session}/wda/screen")
+        except WebDriverError as exc:
+            if display_id is not None or not exc.is_unsupported_command:
+                raise
+            info = None
+        else:
+            info = response.get("value") if isinstance(response, dict) else None
+            if not isinstance(info, dict) or info.get("error"):
+                raise WebDriverError("Invalid WebDriverAgent /wda/screen response")
+
+        def positive(value):
+            return type(value) in (float, int) and math.isfinite(value) and value > 0
+
+        if display_id is None and (info is None or "screenSize" not in info):
+            response = await self.make_request("GET", "/status")
+            status = response.get("value") if isinstance(response, dict) else None
+            if not isinstance(status, dict) or status.get("error"):
+                raise WebDriverError("Invalid WebDriverAgent /status response")
+            build = status.get("build")
+            version = build.get("version") if isinstance(build, dict) else None
+            if isinstance(version, str) and re.fullmatch(r"(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}", version):
+                if tuple(map(int, version.split(".")[:2])) >= (8, 4):
+                    raise WebDriverError(f"WebDriverAgent {version} must return screenSize")
+            size = await self.get_window_size()
+            scale = info.get("scale") if info is not None else await self._estimate_screen_scale(size)
+        else:
+            if display_id is not None and (
+                info is None or type(info.get("displayId")) is not int or info["displayId"] != display_id
+            ):
+                raise WebDriverError(f"Invalid geometry for display {display_id}")
+            size, scale = info.get("screenSize"), info.get("scale")
+        if not isinstance(size, dict) or not all(positive(v) for v in (
+            size.get("width"), size.get("height"), scale
+        )):
+            raise WebDriverError(f"Invalid WebDriverAgent geometry for display {display_id}")
+        return {"width": size["width"], "height": size["height"], "scale": scale}
+
     async def get_screen_scale(self) -> Optional[float]:
         """
         获取屏幕缩放 (dpr). 对齐 JS `getScreenScale`.
@@ -375,11 +435,13 @@ class IOSWebDriverClient(WebDriverClient):
         except Exception as exc:
             logger.debug(f"/wda/screen failed: {exc}")
 
+        return await self._estimate_screen_scale()
+
+    async def _estimate_screen_scale(self, size: dict | None = None) -> Optional[float]:
         try:
-            b64, size = await asyncio.gather(
-                self.take_screenshot(),
-                self.get_window_size(),
-            )
+            if size is None:
+                size = await self.get_window_size()
+            b64 = await self.take_screenshot()
             try:
                 from PIL import Image
             except ImportError:

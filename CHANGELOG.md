@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-03
+
+### Added
+
+- Locate 模型可独立配置。SDK 支持 `deep_locate`、按 API 设置上下文、冻结截图和按模型及用途读取用量指标。
+- 增加 Connect 客户端、可选的 Python 设备服务端、原生 `cases/steps` 运行器、JS 自定义节点适配以及固定预测的 Grounding Benchmark 离线评分。
+- 增加 Harmony、原生桌面和 RDP 设备入口，以及 Chrome Bridge、CDP、Playground 预览和交互录制回放。
+- 增加 OpenAI Chat/Responses 流式请求、Jev 定位和布尔检查、在线基准运行入口、单场景 Gherkin、带图片引用的 Markdown、截图观察、pytest 收集插件、报告合并与徽章。
+
+### Changed
+
+- 定位缺少专用模型时使用默认模型。原来依赖 Insight 做定位的项目可按[模型迁移说明](docs/MODELS.md)更新。Qwen 定位按模型家族区分点与框。
+- Web 输入支持 bulk 和 sequential 策略。iOS 可指定 WDA 显示器，Android 可按目标显示器计算截图尺寸与触控坐标。
+- 单案和套件报告使用 v1.19.0 官方查看器。已验证的范围和后续工作见[移植进度](docs/PORTING_PROGRESS.md)。
+
 ## [0.7.0] - 2026-06-17
 
 核心功能(web / 移动端 / 缓存 / 日志报告 / 坐标)横扫 JS 保真审查(8 区对抗,

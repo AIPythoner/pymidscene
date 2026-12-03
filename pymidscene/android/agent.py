@@ -48,6 +48,7 @@ class AndroidAgent:
         enable_recording: bool = True,
         report_dir: Optional[str] = None,
         app_name_mapping: Optional[Dict[str, str]] = None,
+        ai_contexts: dict[str, str] | None = None,
     ) -> None:
         """
         Args:
@@ -68,6 +69,7 @@ class AndroidAgent:
         self._agent = Agent(
             interface=device,
             model_config=model_config,
+            ai_contexts=ai_contexts,
             cache_id=cache_id,
             cache_strategy=cache_strategy,
             enable_recording=enable_recording,
@@ -82,36 +84,47 @@ class AndroidAgent:
 
     # ==================== AI 核心方法 ====================
 
-    async def ai_locate(self, description: str) -> Optional[LocateResultElement]:
-        return await self._agent.ai_locate(description)
+    def set_ai_context(self, target: str, context: str | None) -> None:
+        self._agent.set_ai_context(target, context)
 
-    async def ai_click(self, description: str) -> bool:
-        return await self._agent.ai_click(description)
+    async def freeze_page_context(self) -> None:
+        await self._agent.freeze_page_context()
+
+    async def unfreeze_page_context(self) -> None:
+        await self._agent.unfreeze_page_context()
+
+    @property
+    def metrics(self) -> dict:
+        return self._agent.metrics
+
+    async def ai_locate(self, description: str, **options) -> Optional[LocateResultElement]:
+        return await self._agent.ai_locate(description, **options)
+
+    async def ai_click(self, description: str, **options) -> bool:
+        return await self._agent.ai_click(description, **options)
 
     # 移动端的"点击"更习惯叫 tap, 保留别名.
-    async def ai_tap(self, description: str) -> bool:
-        return await self._agent.ai_click(description)
+    async def ai_tap(self, description: str, **options) -> bool:
+        return await self._agent.ai_click(description, **options)
 
-    async def ai_input(self, description: str, text: str) -> bool:
-        return await self._agent.ai_input(description, text)
+    async def ai_input(self, description: str, text: str, **options) -> bool:
+        return await self._agent.ai_input(description, text, **options)
 
     async def ai_query(
         self,
         data_schema: str | Dict[str, str],
-        use_cache: bool = True,
-    ) -> Dict[str, Any]:
-        return await self._agent.ai_query(data_schema, use_cache)
+        use_cache: bool = True, **options) -> Dict[str, Any]:
+        return await self._agent.ai_query(data_schema, use_cache, **options)
 
     async def ai_assert(
-        self, assertion: str, error_message: Optional[str] = None
-    ) -> bool:
-        return await self._agent.ai_assert(assertion, error_message or "")
+        self, assertion: str, error_message: Optional[str] = None, **options) -> bool:
+        return await self._agent.ai_assert(assertion, error_message or "", **options)
 
-    async def ai_action(self, action: str) -> bool:
-        return await self._agent.ai_act(action)
+    async def ai_action(self, action: str, **options) -> bool:
+        return await self._agent.ai_act(action, **options)
 
-    async def ai_act(self, action: str) -> bool:
-        return await self._agent.ai_act(action)
+    async def ai_act(self, action: str, **options) -> bool:
+        return await self._agent.ai_act(action, **options)
 
     async def ai_wait_for(
         self,

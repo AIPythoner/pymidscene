@@ -8,6 +8,7 @@ from typing import Optional, Any, List
 import base64
 import asyncio
 import re
+import math
 import sys
 
 from playwright.async_api import Page as PlaywrightPage
@@ -31,6 +32,8 @@ class WebPage(AbstractInterface):
         wait_for_navigation_timeout: Optional[int] = None,
         wait_for_network_idle_timeout: Optional[int] = None,
         force_same_tab_navigation: bool = True,
+        input_strategy: str = 'legacy',
+        keyboard_type_delay: float | None = None,
     ):
         """
         初始化 Playwright 页面适配器
@@ -41,6 +44,8 @@ class WebPage(AbstractInterface):
             wait_for_network_idle_timeout: 网络空闲超时时间（毫秒）
         """
         self.page = page
+        self.input_strategy = input_strategy
+        self.keyboard_type_delay = keyboard_type_delay
         self.wait_for_navigation_timeout = (
             wait_for_navigation_timeout
             if wait_for_navigation_timeout is not None
@@ -211,46 +216,42 @@ class WebPage(AbstractInterface):
         text: str,
         x: Optional[float] = None,
         y: Optional[float] = None,
-        clear_first: bool = True
+        clear_first: bool = True,
+        *,
+        input_strategy: str | None = None,
+        keyboard_type_delay: float | None = None,
     ) -> None:
-        """
-        输入文本
-        
-        🔑 关键：输入前总是将元素滚动到视口中心
+        """Type into the target or the current selection. Delays are milliseconds."""
+        strategy = self.input_strategy if input_strategy is None else input_strategy
+        delay = self.keyboard_type_delay if keyboard_type_delay is None else keyboard_type_delay
+        if strategy not in ("legacy", "bulk", "sequential"):
+            raise ValueError(f"Unknown input strategy: {strategy}")
+        if delay is not None and (not math.isfinite(delay) or delay < 0):
+            raise ValueError("keyboard_type_delay must be finite and non-negative")
+        if strategy == "bulk" and delay:
+            raise ValueError("bulk input requires a zero or omitted keyboard_type_delay")
 
-        Args:
-            text: 要输入的文本
-            x: 可选的 X 坐标（先点击再输入）
-            y: 可选的 Y 坐标（先点击再输入）
-            clear_first: 是否先清空输入框（默认 True，与 JS 版本一致）
-        """
-        logger.debug(f"Inputting text: '{text}' at ({x}, {y}), clear_first={clear_first}")
-
-        # 如果提供了坐标,聚焦到该点(agent 层已经 scrollIntoView,这里只做视口兜底)
-        if x is not None and y is not None:
-            await self.page.mouse.click(x, y)
-            self._mouse_ever_moved = True
-            await asyncio.sleep(0.1)
-
-        # 清空输入框内容(跨平台: mac 使用 Meta+A,其他平台 Ctrl+A —— 与 JS base-page.ts:481-504 对齐)
+        targeted = x is not None and y is not None
         if clear_first:
-            is_mac = sys.platform == "darwin"
-            select_all_chord = "Meta+a" if is_mac else "Control+a"
-            try:
-                await self.page.keyboard.press(select_all_chord)
-                await asyncio.sleep(0.05)
+            if targeted:
+                await self.page.mouse.click(x, y)
+                self._mouse_ever_moved = True
+            await self.page.keyboard.press("Meta+a" if sys.platform == "darwin" else "Control+a")
+            if not text or (targeted and strategy != "bulk"):
                 await self.page.keyboard.press("Backspace")
-                await asyncio.sleep(0.05)
-            except Exception as e:
-                logger.debug(f"Clear with {select_all_chord} failed, falling back: {e}")
-                # 备用方法: 多次退格清除
-                await self.page.keyboard.press("End")
-                for _ in range(100):
-                    await self.page.keyboard.press("Backspace")
+                if text:
+                    await self.page.evaluate("() => new Promise(resolve => requestAnimationFrame(resolve))")
 
-        # 输入文本 —— delay=80ms 对齐 JS base-page.ts:447,避免受控输入框丢字
-        await self.page.keyboard.type(text, delay=80)
-        # 输入可能触发自动提交/跳转,等导航落定(对齐 JS afterInvokeAction)
+        if text:
+            if strategy == "bulk":
+                await self.page.keyboard.insert_text(text)
+            elif strategy == "sequential":
+                for index, character in enumerate(text):
+                    await self.page.keyboard.type(character, delay=0)
+                    if delay and index < len(text) - 1:
+                        await asyncio.sleep(delay / 1000)
+            else:
+                await self.page.keyboard.type(text, delay=80 if delay is None else delay)
         await self.wait_for_navigation()
 
     async def double_click(self, x: float, y: float) -> None:

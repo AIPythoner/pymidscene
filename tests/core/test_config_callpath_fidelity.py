@@ -6,6 +6,13 @@ run-dir resolution, report tag.
 
 from __future__ import annotations
 
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
 import pytest
 
 from pymidscene.core.ai_model.service_caller import (
@@ -23,6 +30,62 @@ from pymidscene.core.run_manager import MidsceneRunManager
 
 
 KEYS = KEYS_MAP[INTENT_DEFAULT]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["environment", "model_config"])
+@pytest.mark.parametrize("sample", json.loads(
+    (Path(__file__).parents[1] / "upstream/model-routing.json").read_text()
+), ids=["four-slots", "insight-only-override", "default-only"])
+async def test_public_agent_requests_match_upstream_slots(sample, source, monkeypatch):
+    from pymidscene.core.agent.agent import Agent
+    from pymidscene.shared.env import model_config_manager
+
+    for key in list(os.environ):
+        if key.startswith(("MIDSCENE_", "OPENAI_")):
+            monkeypatch.delenv(key)
+    config = sample["config"]
+    if source == "environment":
+        for key, value in config.items():
+            monkeypatch.setenv(key, str(value))
+        monkeypatch.setattr(model_config_manager, "global_model_config_manager", None)
+        config = None
+    interface = SimpleNamespace(
+        screenshot=AsyncMock(return_value="ZmFrZQ=="),
+        get_size=AsyncMock(return_value={"width": 200, "height": 100}),
+        click=AsyncMock(),
+    )
+    agent = Agent(interface, model_config=config, enable_recording=False)
+    expected = {}
+    for intent, slot, name, base, key, timeout in sample["expected"]:
+        selected = agent.model_config_manager.get_model_config(intent)
+        assert (selected.intent, selected.slot) == (intent, slot)
+        expected[intent] = (base + "/chat/completions", name, f"Bearer {key}", timeout / 1000)
+
+    calls = []
+    replies = iter(['{"bbox":[20,10,40,20]}', '{"bbox":[20,10,40,20]}',
+                   '<data-json>{"ok":true}</data-json>',
+                   '<log>done</log><complete-task success="true">ok</complete-task>'])
+
+    def respond(request):
+        calls.append((str(request.url), json.loads(request.content)["model"],
+                      request.headers["authorization"], request.extensions["timeout"]["read"]))
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": next(replies)}}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+        })
+
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    assert (await agent.ai_locate("button")).center == (31, 16)
+    assert await agent.ai_click("button")
+    interface.click.assert_awaited_once_with(31, 16)
+    assert await agent.ai_query("status") == {"data": {"ok": True}}
+    assert await agent.ai_act("finish")
+    assert calls == [expected[i] for i in ("locate", "locate", "insight", "planning")]
+    assert agent.metrics["byIntent"]["locate"]["calls"] == 2
+    assert agent.metrics["totalTokens"] == 20
+    assert agent.metrics["byModel"][expected["locate"][1]]["calls"] >= 2
 
 
 # --- deep_think per-family request shape ------------------------------------

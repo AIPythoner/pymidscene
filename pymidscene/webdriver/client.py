@@ -19,6 +19,17 @@ from ..shared.logger import logger
 class WebDriverError(RuntimeError):
     """WebDriver HTTP 请求失败的通用异常."""
 
+    def __init__(self, message: str, status: int | None = None, code: str | None = None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+    @property
+    def is_unsupported_command(self) -> bool:
+        return (self.status == 404 and self.code == "unknown command") or (
+            self.status in (405, 500, 501) and self.code == "unsupported operation"
+        )
+
 
 class WebDriverClient:
     """
@@ -114,7 +125,8 @@ class WebDriverClient:
                 if isinstance(err, dict) and err.get("error"):
                     raise WebDriverError(
                         f"WDA {method} {path} failed: "
-                        f"{err.get('error')} - {err.get('message', '')}"
+                        f"{err.get('error')} - {err.get('message', '')}",
+                        response.status_code, err["error"],
                     )
             raise WebDriverError(
                 f"WDA {method} {path} failed with {response.status_code}: {body}"

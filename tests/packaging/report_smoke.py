@@ -1,6 +1,7 @@
 """Smoke checks for installed report-template packaging."""
 
 import asyncio
+import json
 import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -123,6 +124,11 @@ def main() -> None:
         matches[0].group(1)
         == '<script type="midscene_web_dump" type="application/json">'
     ), "Generated report HTML should use the JS dump tag shape (two type attrs)."
+    dump = json.loads(matches[0].group(2))
+    tasks = [task for execution in dump["executions"] for task in execution["tasks"]]
+    assert tasks and all(task.get("taskId") for task in tasks)
+    assert len({task["taskId"] for task in tasks}) == len(tasks)
+    assert all(task["uiContext"]["shotSize"]["width"] > 0 for task in tasks)
     assert "无法加载 JS 版本的 React 可视化模板" not in html, (
         "Generated report HTML should be rendered from packaged report_template resources, "
         "not the template-unavailable fallback page."

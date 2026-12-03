@@ -55,6 +55,17 @@ def _locate_prompt(value: Any) -> str | None:
     return None
 
 
+def _locate_options(item: dict) -> dict:
+    options = {"context": item["context"]} if "context" in item else {}
+    for key in ("deepLocate", "deepThink"):
+        if item.get(key) is not None:
+            if not isinstance(item[key], bool):
+                raise ValueError(f"{key} requires a boolean")
+            options["deep_locate"] = item[key]
+            break
+    return options
+
+
 class ScriptPlayer:
     """跑单个 yaml 脚本的执行器。"""
 
@@ -153,30 +164,11 @@ class ScriptPlayer:
             logger.error(f"[{self.file_name}] setup failed: {exc}")
             return
 
-        agent = setup.agent
-        platform = setup.platform
-        error_flag = False
         try:
-            for task_status in self.task_status_list:
-                task = self.script.tasks[task_status.index]
-                task_status.status = "running"
-                try:
-                    await self._play_task(task, task_status, agent, platform)
-                    task_status.status = "done"
-                except Exception as exc:  # noqa: BLE001
-                    task_status.status = "error"
-                    task_status.error = exc
-                    logger.error(
-                        f"[{self.file_name}] task '{task.name}' failed: {exc}"
-                    )
-                    if task.continue_on_error:
-                        continue
-                    error_flag = True
-                    break
-            self.status = "error" if error_flag else "done"
+            await self.run_with_agent(setup.agent, setup.platform)
         finally:
             try:
-                self.report_file = agent.finish()
+                self.report_file = setup.agent.finish()
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[{self.file_name}] finish() failed: {exc}")
             for fn in reversed(setup.teardown):
@@ -184,6 +176,23 @@ class ScriptPlayer:
                     await fn()
                 except Exception:  # noqa: BLE001
                     pass
+
+    async def run_with_agent(self, agent: Any, platform: str) -> None:
+        self.status = "running"
+        for task_status in self.task_status_list:
+            task = self.script.tasks[task_status.index]
+            task_status.status = "running"
+            try:
+                await self._play_task(task, task_status, agent, platform)
+                task_status.status = "done"
+            except Exception as exc:
+                task_status.status = "error"
+                task_status.error = exc
+                logger.error(f"[{self.file_name}] task '{task.name}' failed: {exc}")
+                if not task.continue_on_error:
+                    self.status = "error"
+                    return
+        self.status = "done"
 
     async def _play_task(
         self,
@@ -211,7 +220,13 @@ class ScriptPlayer:
         # 1) aiAct / aiAction / ai —— 完整 plan-execute-replan,无返回值存储
         if "aiAct" in item or "aiAction" in item or "ai" in item:
             prompt = item.get("aiAct") or item.get("aiAction") or item.get("ai")
-            await core.ai_act(str(prompt))
+            options = {
+                new: item[old] for old, new in (
+                    ("effort", "effort"), ("deepThink", "deep_think"),
+                    ("deepLocate", "deep_locate"), ("context", "context"),
+                ) if old in item
+            }
+            await core.ai_act(str(prompt), **options)
             return
 
         # 2) aiAssert —— 存 {pass, thought, message},失败抛错
@@ -249,7 +264,9 @@ class ScriptPlayer:
             self._set_result(name, await core.ai_ask(str(item["aiAsk"])))
             return
         if "aiLocate" in item:
-            el = await core.ai_locate(str(item["aiLocate"]))
+            el = await core.ai_locate(
+                self._require_prompt(item["aiLocate"], "aiLocate"), **_locate_options(item)
+            )
             located = (
                 {"rect": getattr(el, "rect", None), "center": getattr(el, "center", None)}
                 if el is not None
@@ -312,10 +329,17 @@ class ScriptPlayer:
             else:
                 prompt = _locate_prompt(item.get("aiInput"))
                 text = item.get("value")
-            if not prompt:
+            if not prompt and not ("value" in item and item.get("aiInput") == ""):
                 raise ValueError("aiInput requires a locate prompt")
+            if text is None:
+                raise ValueError("aiInput requires a value")
+            options = _locate_options(item)
+            if "inputStrategy" in item:
+                options["input_strategy"] = item["inputStrategy"]
+            if "keyboardTypeDelay" in item:
+                options["keyboard_type_delay"] = item["keyboardTypeDelay"]
             await core.ai_input(
-                str(prompt), str(text), mode=item.get("mode", "replace")
+                prompt or "", str(text), mode=item.get("mode", "replace"), **options
             )
             return
 
@@ -355,26 +379,26 @@ class ScriptPlayer:
         core = getattr(agent, "agent", agent)
 
         if "aiTap" in item:
-            await core.ai_tap(self._require_prompt(item["aiTap"], "aiTap"))
+            await core.ai_tap(self._require_prompt(item["aiTap"], "aiTap"), **_locate_options(item))
             return
         if "aiRightClick" in item:
             await core.ai_right_click(
-                self._require_prompt(item["aiRightClick"], "aiRightClick")
+                self._require_prompt(item["aiRightClick"], "aiRightClick"), **_locate_options(item)
             )
             return
         if "aiDoubleClick" in item:
             await core.ai_double_click(
-                self._require_prompt(item["aiDoubleClick"], "aiDoubleClick")
+                self._require_prompt(item["aiDoubleClick"], "aiDoubleClick"), **_locate_options(item)
             )
             return
         if "aiHover" in item:
-            await core.ai_hover(self._require_prompt(item["aiHover"], "aiHover"))
+            await core.ai_hover(self._require_prompt(item["aiHover"], "aiHover"), **_locate_options(item))
             return
         if "aiClearInput" in item:
             prompt = _locate_prompt(item["aiClearInput"])
             if not prompt:
                 raise ValueError("aiClearInput requires a locate prompt")
-            await core.ai_input(str(prompt), "", mode="clear")
+            await core.ai_input(str(prompt), "", mode="clear", **_locate_options(item))
             return
         if "aiDragAndDrop" in item:
             from_prompt = _locate_prompt(item.get("from"))
@@ -426,6 +450,33 @@ class ScriptPlayer:
                 ),
             )
             return
+        if "runHdcShell" in item or "RunHdcShell" in item:
+            if not hasattr(agent, "run_hdc_shell"):
+                raise ValueError("runHdcShell is only supported on the harmony target")
+            command = item.get("runHdcShell") or item.get("RunHdcShell")
+            self._set_result(name, await agent.run_hdc_shell(str(command)))
+            return
+        if "terminate" in item or "Terminate" in item:
+            if not hasattr(agent, "terminate"):
+                raise ValueError(f"'terminate' is not supported on the {platform} target")
+            await agent.terminate(str(item.get("terminate") or item.get("Terminate")))
+            return
+        if platform == "harmony":
+            for action, method in (("Back", "back"), ("Home", "home"), ("RecentApps", "recent_apps")):
+                if action in item or action[:1].lower() + action[1:] in item:
+                    await getattr(agent, method)()
+                    return
+        if platform == "connect":
+            for action in core.get_action_space():
+                action_name = action["name"]
+                if not action.get("primitive") and action_name in item:
+                    params = item[action_name] or {}
+                    if not isinstance(params, dict):
+                        raise ValueError(f"Connect action {action_name} expects a mapping")
+                    value = await core.call_action_in_action_space(action_name, params)
+                    if value is not None:
+                        self._set_result(name, value)
+                    return
 
         raise ValueError(
             f"unknown flowItem in yaml: {sorted(k for k in item if k != 'name')}"
@@ -453,7 +504,7 @@ class ScriptPlayer:
         agent: Any, platform: str, x: float, y: float, duration: Any
     ) -> None:
         dur = int(duration or 500)
-        if platform == "web":
+        if platform in ("web", "computer", "harmony"):
             await agent.interface.long_press(x, y, dur)
         else:
             await agent.long_press(x, y, dur)
@@ -462,7 +513,7 @@ class ScriptPlayer:
     async def _do_drag(
         agent: Any, platform: str, fx: float, fy: float, tx: float, ty: float
     ) -> None:
-        if platform == "web":
+        if platform in ("web", "computer", "harmony"):
             await agent.interface.drag_and_drop(fx, fy, tx, ty)
         else:
             await agent.drag_and_drop((fx, fy), (tx, ty))

@@ -14,8 +14,11 @@ import importlib.util
 import json
 import os
 from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 
 from ..shared.logger import logger
 from .yaml_script import MidsceneYamlScript, detect_target_type
@@ -46,6 +49,8 @@ _ANDROID_OPT_MAP = {
 _IOS_OPT_MAP = {
     "wdaHost": "wda_host",
     "wdaPort": "wda_port",
+    "wdaDisplayId": "wda_display_id",
+    "defaultActiveApplication": "default_active_application",
     "wdaBaseUrl": "wda_base_url",
     "wdaTimeout": "wda_timeout",
     "autoDismissKeyboard": "auto_dismiss_keyboard",
@@ -77,6 +82,8 @@ def _agent_kwargs(
     script: MidsceneYamlScript, file_name: str, report_dir: str | None
 ) -> dict:
     kwargs: dict = {"cache_id": _resolve_cache_id(script, file_name)}
+    if script.agent.get("aiContexts") is not None:
+        kwargs["ai_contexts"] = script.agent["aiContexts"]
     if report_dir:
         kwargs["report_dir"] = report_dir
     return kwargs
@@ -100,103 +107,117 @@ async def _setup_web(
 ) -> SetupResult:
     web = script.web or {}
     url = web.get("url")
-    if not url:
-        raise ValueError("web target requires a 'url' field")
-    if web.get("serve"):
-        logger.warning(
-            "web 'serve' (local static server) is not supported by the Python "
-            "CLI yet; ignoring and using the url as-is."
-        )
     if web.get("bridgeMode"):
-        raise ValueError(
-            "web 'bridgeMode' is not supported by the Python CLI "
-            "(requires the Chrome extension bridge)."
-        )
+        from ..core.agent.agent import Agent
+        from ..web_integration.bridge import BridgeDevice
+
+        mode = web["bridgeMode"]
+        if mode not in ("currentTab", "newTabWithUrl") or (mode == "newTabWithUrl" and not url):
+            raise ValueError("bridgeMode requires currentTab or newTabWithUrl (with a URL)")
+        device = BridgeDevice(timeout=float(web.get("bridgeTimeout", 30000)) / 1000)
+        try:
+            await device.start(int(web.get("bridgePort", 3766)))
+            logger.info(f"Connect the Midscene Chrome extension to http://127.0.0.1:{device.port}")
+            if mode == "currentTab":
+                await device.connect_current_tab(web.get("tabId"))
+            else:
+                await device.connect_new_tab(url)
+                if web.get("closeNewTabsAfterDisconnect"):
+                    await device.call("setDestroyOptions", {"closeTab": True})
+            agent = Agent(device, driver_type="web", **_agent_kwargs(script, file_name, report_dir))
+        except BaseException:
+            await device.destroy()
+            raise
+        return SetupResult(agent=agent, platform="web", teardown=[device.destroy])
+    endpoint = web.get("cdpEndpoint")
+    if not (url or endpoint or web.get("serve")):
+        raise ValueError("web target requires a 'url', 'serve', or 'cdpEndpoint' field")
 
     from playwright.async_api import async_playwright
 
     from ..web_integration.playwright.agent import PlaywrightAgent
 
-    teardown: list[TeardownFn] = []
-
-    # 共享模式:复用 batch 建好的同一个 context(共享 cookie/会话, 对齐 JS 的
-    # browser.newPage() 同 browser 共享语义);非共享:本文件独占 pw+browser
-    # +context, 结束后全部关闭。
-    if shared_context is not None:
-        context = shared_context
-        own_context = False
-        pw = None
-        browser = None
-    else:
-        context_kwargs: dict = {}
-        user_agent = web.get("userAgent")
-        if user_agent:
-            context_kwargs["user_agent"] = user_agent
-        scale = web.get("viewportScale")
-        if scale:
-            context_kwargs["device_scale_factor"] = scale
-        if web.get("acceptInsecureCerts"):
-            context_kwargs["ignore_https_errors"] = True
-        if headed:
-            context_kwargs["no_viewport"] = True
+    async with AsyncExitStack() as cleanup:
+        if web.get("serve"):
+            try:
+                from aiohttp import web as http_server
+            except ImportError as exc:
+                raise RuntimeError("Install pymidscene[playground] for the local static server") from exc
+            root = Path(web["serve"]).resolve(strict=True)
+            application = http_server.Application()
+            application.router.add_static("/", root)
+            server = http_server.AppRunner(application)
+            cleanup.push_async_callback(server.cleanup)
+            await server.setup()
+            await http_server.TCPSite(server, "127.0.0.1", 0).start()
+            url = urljoin(f"http://127.0.0.1:{server.addresses[0][1]}/", url or "index.html")
+        if endpoint:
+            pw = await async_playwright().start()
+            cleanup.push_async_callback(pw.stop)
+            browser = await pw.chromium.connect_over_cdp(endpoint)
+            if not browser.contexts:
+                raise RuntimeError("Connected Chrome has no default context")
+            context = browser.contexts[0]
+        elif shared_context is not None:
+            context = shared_context
         else:
-            context_kwargs["viewport"] = {
-                "width": int(web.get("viewportWidth") or _DEFAULT_VIEWPORT_WIDTH),
-                "height": int(web.get("viewportHeight") or _DEFAULT_VIEWPORT_HEIGHT),
-            }
-        pw = await async_playwright().start()
-        browser = await pw.chromium.launch(headless=not headed)
-        context = await browser.new_context(**context_kwargs)
-        own_context = True
+            context_kwargs = _map_opt(web, {
+                "userAgent": "user_agent", "viewportScale": "device_scale_factor",
+                "acceptInsecureCerts": "ignore_https_errors",
+            })
+            if headed:
+                context_kwargs["no_viewport"] = True
+            else:
+                context_kwargs["viewport"] = {
+                    "width": int(web.get("viewportWidth") or _DEFAULT_VIEWPORT_WIDTH),
+                    "height": int(web.get("viewportHeight") or _DEFAULT_VIEWPORT_HEIGHT),
+                }
+            pw = await async_playwright().start()
+            cleanup.push_async_callback(pw.stop)
+            launch_options = {"args": web["chromeArgs"]} if web.get("chromeArgs") else {}
+            browser = await pw.chromium.launch(headless=not headed, **launch_options)
+            cleanup.push_async_callback(browser.close)
+            context = await browser.new_context(**context_kwargs)
+            cleanup.push_async_callback(context.close)
 
-    cookie_path = web.get("cookie")
-    if cookie_path:
-        # 不吞错(对齐 JS:cookie 读取/解析失败直接让 setup 失败, 而不是
-        # 静默无 cookie 运行后在登录态断言处莫名失败)。
-        with open(cookie_path, encoding="utf-8") as fh:
-            cookies = json.load(fh)
-        await context.add_cookies(cookies)
+        cookie_path = web.get("cookie")
+        if cookie_path:
+            with open(cookie_path, encoding="utf-8") as fh:
+                await context.add_cookies(json.load(fh))
 
-    page = await context.new_page()
-    await page.goto(url)
+        if endpoint and not url:
+            if not context.pages:
+                raise RuntimeError("Connected Chrome has no page. Provide web.url to open a new page.")
+            web_pages = [item for item in context.pages if item.url.startswith(("http://", "https://"))]
+            page = (web_pages or context.pages)[-1]
+        else:
+            page = await context.new_page()
+            if endpoint or shared_context is not None:
+                cleanup.push_async_callback(page.close)
+            await page.goto(url)
 
-    wait_idle = web.get("waitForNetworkIdle")
-    if wait_idle is None or (
-        isinstance(wait_idle, dict) and wait_idle.get("timeout", 1) != 0
-    ):
-        try:
-            await page.wait_for_load_state("networkidle")
-        except Exception as exc:  # noqa: BLE001
-            cont = True
-            if isinstance(wait_idle, dict):
-                cont = wait_idle.get("continueOnNetworkIdleError", True)
-            if not cont:
-                raise
-            logger.warning(f"waitForNetworkIdle: {exc} (continuing)")
+        wait_idle = web.get("waitForNetworkIdle")
+        if wait_idle is None or (isinstance(wait_idle, dict) and wait_idle.get("timeout", 1) != 0):
+            idle_options = wait_idle if isinstance(wait_idle, dict) else {}
+            try:
+                kwargs = {"timeout": idle_options["timeout"]} if "timeout" in idle_options else {}
+                await page.wait_for_load_state("networkidle", **kwargs)
+            except Exception as exc:  # noqa: BLE001
+                if not idle_options.get("continueOnNetworkIdleError", True):
+                    raise
+                logger.warning(f"waitForNetworkIdle: {exc} (continuing)")
 
-    agent = PlaywrightAgent(page, **_agent_kwargs(script, file_name, report_dir))
+        input_options = _map_opt(web, {
+            "inputStrategy": "input_strategy", "keyboardTypeDelay": "keyboard_type_delay",
+        })
+        agent = PlaywrightAgent(page, **input_options, **_agent_kwargs(script, file_name, report_dir))
+        owned = cleanup.pop_all()
 
     async def _teardown() -> None:
-        if keep_window:
-            return
-        if own_context:
-            for closer in (context.close, getattr(browser, "close", None),
-                           getattr(pw, "stop", None)):
-                if closer is None:
-                    continue
-                try:
-                    await closer()
-                except Exception:  # noqa: BLE001
-                    pass
-        else:
-            # 共享 context:只关本文件的 page, context/browser 由 batch 收尾。
-            try:
-                await page.close()
-            except Exception:  # noqa: BLE001
-                pass
+        if not keep_window:
+            await owned.aclose()
 
-    teardown.append(_teardown)
-    return SetupResult(agent=agent, platform="web", teardown=teardown)
+    return SetupResult(agent=agent, platform="web", teardown=[_teardown])
 
 
 async def _setup_android(
@@ -312,6 +333,56 @@ async def setup_agent(
         return await _setup_android(script, file_name, report_dir)
     if platform == "ios":
         return await _setup_ios(script, file_name, report_dir)
+    if platform == "harmony":
+        from ..harmony import agent_from_hdc_device
+
+        target = script.harmony or {}
+        agent = await agent_from_hdc_device(
+            **_map_opt(target, {
+                "deviceId": "device_id", "hdcPath": "hdc_path", "appNameMapping": "app_name_mapping",
+            }),
+            **_agent_kwargs(script, file_name, report_dir),
+        )
+        try:
+            if target.get("launch"):
+                await agent.launch(target["launch"])
+        except BaseException:
+            await agent.device.destroy()
+            raise
+        return SetupResult(agent=agent, platform=platform, teardown=[agent.device.destroy])
+    if platform == "computer":
+        from ..computer import agent_for_computer, agent_for_rdp_computer
+
+        target = script.computer or {}
+        opts = _agent_kwargs(script, file_name, report_dir)
+        if target.get("host"):
+            network_keys = (
+                "port", "username", "password", "domain", "localAddress", "adminSession",
+                "ignoreCertificate", "securityProtocol", "desktopWidth", "desktopHeight",
+            )
+            agent = await agent_for_rdp_computer(
+                target["host"], helper_path=target.get("helperPath"),
+                connection_options={key: target[key] for key in network_keys if key in target},
+                **opts,
+            )
+        else:
+            agent = await agent_for_computer(
+                **_map_opt(target, {
+                    "displayId": "display_id", "display": "display", "headless": "use_xvfb",
+                    "xvfbWidth": "xvfb_width", "xvfbHeight": "xvfb_height",
+                    "keyboardTypeDelay": "keyboard_type_delay", "inputStrategy": "input_strategy",
+                }),
+                **opts,
+            )
+        return SetupResult(agent=agent, platform=platform, teardown=[agent.device.destroy])
+    if platform == "connect":
+        from ..connect import agent_over_connect_protocol
+
+        target = script.connect or {}
+        agent = await agent_over_connect_protocol(
+            target.get("url"), target.get("token"), **_agent_kwargs(script, file_name, report_dir),
+        )
+        return SetupResult(agent=agent, platform=platform, teardown=[agent.interface.destroy])
     return await _setup_interface(script, file_name, report_dir)
 
 

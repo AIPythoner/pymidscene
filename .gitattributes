@@ -11,4 +11,4 @@
 pymidscene/resources/report_template/** linguist-vendored
 
 # Keep the bundled report template as-is — no CRLF/LF auto-conversion.
-pymidscene/resources/report_template/report.html -text
+pymidscene/resources/report_template/report.html -text -whitespace

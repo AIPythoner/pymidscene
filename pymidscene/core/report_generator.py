@@ -73,6 +73,8 @@ class ReportStep:
 
     # 错误信息
     error_message: Optional[str] = None
+    ai_intent: Optional[str] = None
+    user_context: Optional[str] = None
 
     def to_dict(self) -> dict:
         """转换为与 JS 版本兼容的字典格式"""
@@ -82,7 +84,7 @@ class ReportStep:
             "stepId": result["step_id"],
             "stepIndex": result["step_index"],
             "type": result["action_type"],
-            "param": {"prompt": result["prompt"]},
+            "param": {"prompt": result["prompt"], **({"userContext": self.user_context} if self.user_context else {})},
             "timestamp": result["timestamp"],
             "durationMs": result["duration_ms"],
             "status": result["status"],
@@ -97,6 +99,7 @@ class ReportStep:
             } if result["element_bbox"] else None,
             "aiInfo": {
                 "model": result["ai_model"],
+                "intent": self.ai_intent,
                 "tokens": result["ai_tokens"],
                 "response": result["ai_response"],
                 "reasoning": result["ai_reasoning"],

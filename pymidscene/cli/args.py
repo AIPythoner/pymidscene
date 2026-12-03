@@ -19,7 +19,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-_DOTTED_RE = re.compile(r"^--(web|android|ios)\.(.+)$")
+_DOTTED_RE = re.compile(r"^--(web|android|ios|connect|computer|harmony)\.(.+)$")
 
 
 def _coerce(value: str) -> Any:
@@ -56,12 +56,15 @@ def _store_both_formats(target: dict, key: str, value: Any) -> None:
     target[camel] = value
 
 
-def _extract_dotted(argv: list[str]) -> tuple[list[str], dict, dict, dict]:
+def _extract_dotted(argv: list[str]) -> tuple[list[str], dict[str, dict]]:
     """抽出 ``--web.x val`` / ``--web.x=val`` 形式,返回剩余 argv 和三个 env dict。"""
     web: dict = {}
     android: dict = {}
     ios: dict = {}
-    namespaces = {"web": web, "android": android, "ios": ios}
+    connect: dict = {}
+    namespaces = {
+        "web": web, "android": android, "ios": ios, "connect": connect, "computer": {}, "harmony": {},
+    }
 
     remaining: list[str] = []
     i = 0
@@ -98,7 +101,7 @@ def _extract_dotted(argv: list[str]) -> tuple[list[str], dict, dict, dict]:
         _store_both_formats(namespaces[ns_name], key_part, value)
         i += 1
 
-    return remaining, web, android, ios
+    return remaining, namespaces
 
 
 @dataclass
@@ -120,12 +123,15 @@ class CliOptions:
     web: dict = field(default_factory=dict)
     android: dict = field(default_factory=dict)
     ios: dict = field(default_factory=dict)
+    connect: dict = field(default_factory=dict)
+    computer: dict = field(default_factory=dict)
+    harmony: dict = field(default_factory=dict)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pymidscene",
-        description="Run Midscene YAML automation scripts (web / android / ios).",
+        description="Run Midscene YAML automation scripts and platform actions.",
         epilog=(
             "Examples:\n"
             "  pymidscene ./script.yaml\n"
@@ -133,6 +139,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  pymidscene --files a.yaml b.yaml --concurrent 2\n"
             "  pymidscene --config ./suite.yaml --continue-on-error\n"
             "  pymidscene ./web.yaml --headed --web.viewportWidth 1920\n"
+            "\nCommands: web, android, ios, computer, harmony, connect, test, model, report, recorder\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -170,7 +177,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def parse_args(argv: list[str]) -> CliOptions:
     """解析命令行,返回 :class:`CliOptions`。"""
-    remaining, web, android, ios = _extract_dotted(list(argv))
+    remaining, namespaces = _extract_dotted(list(argv))
     parser = build_parser()
     ns = parser.parse_args(remaining)
     return CliOptions(
@@ -186,9 +193,7 @@ def parse_args(argv: list[str]) -> CliOptions:
         dotenv_override=ns.dotenv_override,
         dotenv_debug=ns.dotenv_debug,
         url=ns.url,
-        web=web,
-        android=android,
-        ios=ios,
+        **namespaces,
     )
 
 

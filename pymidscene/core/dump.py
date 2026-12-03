@@ -638,6 +638,8 @@ class SessionRecorder:
                 ai_prompt_tokens=step.ai_prompt_tokens,  # F1
                 ai_completion_tokens=step.ai_completion_tokens,  # F1
                 ai_model=step.ai_model,  # F1
+                ai_intent=step.ai_intent,
+                user_context=step.user_context,
                 ai_response=step.ai_response,  # F1
                 hit_by=step.hit_by,  # F2
                 group_key=group_key,  # F4

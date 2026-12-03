@@ -102,6 +102,7 @@ def _make_locate_agent(model_family: str, responses: list):
         return img_b64, {"width": 2000, "height": 2000, "dpr": 1}
 
     async def _call(messages, intent):
+        assert intent == "locate"
         state["calls"].append(messages)
         i = state["i"]
         state["i"] += 1
@@ -109,9 +110,11 @@ def _make_locate_agent(model_family: str, responses: list):
 
     agent._capture_ai_screenshot = _shot
     agent._call_ai_with_config_async = _call
-    agent._get_model_config = lambda intent: SimpleNamespace(
-        model_name="m", model_family=model_family
-    )
+    def model_config(intent):
+        assert intent == "locate"
+        return SimpleNamespace(model_name="locate-model", model_family=model_family)
+
+    agent._get_model_config = model_config
     agent._resolve_model_family = lambda config: model_family
     return agent, state
 
@@ -159,6 +162,16 @@ async def test_deepthink_disabled_for_auto_glm_family():
     # point 500/1000*2000 = 1000 -> 10px bbox around -> center (1000,1000)
     cx, cy = el.center
     assert round(cx) == 1000 and round(cy) == 1000
+    assert el.rect == {"left": 996.5, "top": 996.5, "width": 8, "height": 8}
+
+
+@pytest.mark.asyncio
+async def test_explicit_deep_locate_false_overrides_deprecated_alias():
+    agent, state = _make_locate_agent("qwen2.5-vl", ['{"bbox":[0,0]}'])
+    el = await agent.ai_locate("corner", deep_locate=False, deep_think=True)
+    assert state["i"] == 1
+    assert el.center == (0, 0)
+    assert el.rect == {"left": 0, "top": 0, "width": 8, "height": 8}
 
 
 @pytest.mark.asyncio

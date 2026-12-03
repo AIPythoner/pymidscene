@@ -8,9 +8,13 @@ PyMidscene - Python port of Midscene AI automation framework
     await agent.ai_click("搜索按钮")
 """
 
+__version__ = "0.8.0"
+
 # 核心类 - 直接导出
 from pymidscene.web_integration.playwright import PlaywrightAgent, WebPage
 from pymidscene.core.agent.agent import Agent
+from pymidscene.computer import ComputerAgent, ComputerDevice, RDPDevice, agent_for_computer, agent_for_rdp_computer
+from pymidscene.harmony import HarmonyAgent, HarmonyDevice, agent_from_hdc_device
 
 # Android 入口 - 条件导入, adbutils 未装则占位
 try:
@@ -49,7 +53,6 @@ from pymidscene.shared.types import (
 from pymidscene.shared.logger import logger
 
 # 版本信息
-__version__ = "0.7.0"
 __author__ = "PyMidscene Team"
 
 __all__ = [
@@ -57,6 +60,14 @@ __all__ = [
     "PlaywrightAgent",  # 简化 API，直接传入 page
     "WebPage",          # Playwright 适配器
     "Agent",            # 底层 Agent
+    "ComputerAgent",
+    "ComputerDevice",
+    "RDPDevice",
+    "HarmonyAgent",
+    "HarmonyDevice",
+    "agent_for_computer",
+    "agent_for_rdp_computer",
+    "agent_from_hdc_device",
 
     # 版本信息
     "__version__",

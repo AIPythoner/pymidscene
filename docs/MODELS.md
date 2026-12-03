@@ -60,6 +60,29 @@ config = {
 agent = PlaywrightAgent(page, model_config=config)
 ```
 
+## 从 0.7.0 迁移定位配置
+
+| 用途 | 环境变量前缀 | 使用入口 |
+| --- | --- | --- |
+| 默认 | `MIDSCENE_MODEL_` | 必填的基础配置，也是各用途缺少专用模型时的回退 |
+| 定位 | `MIDSCENE_LOCATE_MODEL_` | `ai_locate`、点击前的定位、两段式定位的两次请求 |
+| 查询 | `MIDSCENE_INSIGHT_MODEL_` | `ai_query`、断言与数据提取 |
+| 规划 | `MIDSCENE_PLANNING_MODEL_` | `ai_act` 的规划请求 |
+
+0.7.0 中为定位单独配置了 Insight 的项目，请把该模型的名称、地址、密钥和家族复制到 Locate 配置。需要继续用同一模型做查询时保留 Insight 配置。仅配置默认模型的项目可继续使用原配置。
+
+```dotenv
+MIDSCENE_LOCATE_MODEL_NAME=qwen-vl-max
+MIDSCENE_LOCATE_MODEL_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+MIDSCENE_LOCATE_MODEL_API_KEY=your-key
+MIDSCENE_LOCATE_MODEL_FAMILY=qwen2.5-vl
+MIDSCENE_LOCATE_MODEL_TIMEOUT=30000
+```
+
+各用途以 `NAME` 启用独立配置，`TIMEOUT` 单位为毫秒。`Agent(..., model_config={...})` 接受相同的环境变量名。单步操作可用 `deep_locate=True` 开启两段式定位，显式设置优先于旧参数 `deep_think`。定位失败仍返回 `None`。Auto-GLM 点响应和 Qwen2.5、Doubao 的两坐标数组保留点击中心，并提供 8×8 像素的近似矩形。
+
+本次对照了 Qwen2.5-VL、Qwen3-VL、Qwen3、Qwen3.5、Qwen3.6 和 Qwen4 的定位返回值。前五者接受 `bbox_2d`，Qwen4 接受 `point` 或 `point_2d`。Qwen2.5 使用截图像素，后续家族按 0–1000 归一化。框坐标包含两个端点；点击中心单独计算。实际回包和期望像素记录在 [Qwen 定位样本](../tests/upstream/qwen-locate.json)。
+
 ## 各模型详细配置
 
 ### 豆包 Doubao（火山引擎）
@@ -116,3 +139,8 @@ A: 检查 `MIDSCENE_MODEL_FAMILY` 是否正确设置。不同模型返回的坐�
 ### Q: 如何切换模型？
 
 A: 修改环境变量或 `.env` 文件即可，无需修改代码。
+## 协议与流式响应
+
+在对应用途的环境变量前缀下设置 `MODEL_PROTOCOL=openai-chat` 或 `openai-responses`。例如 `MIDSCENE_LOCATE_MODEL_PROTOCOL=openai-responses` 只覆盖定位槽位。默认使用各 Python 模型调用路径。OpenAI 兼容协议支持 `MODEL_STREAM_MODE=stream`、`MODEL_EXTRA_BODY_JSON`、`MODEL_INIT_CONFIG_JSON` 中的自定义请求头，以及部分家族的推理配置。运行 `pymidscene model check` 可查看当前槽位、端点和协议，`pymidscene model verify` 可向端点发出合成样本请求。
+
+Jev 定位和布尔任务使用 System One。指定 `MIDSCENE_MODEL_FAMILY=jev` 和 `MIDSCENE_MODEL_ENDPOINT` 可直连 System One 端点，或由 `MIDSCENE_MODEL_BASE_URL` 加上 `/systemone`。支持套用同样的定位、Insight 专用前缀。

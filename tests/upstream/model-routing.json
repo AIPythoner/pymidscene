@@ -1,0 +1,151 @@
+[
+  {
+    "config": {
+      "MIDSCENE_MODEL_NAME": "model-default",
+      "MIDSCENE_MODEL_BASE_URL": "https://default.invalid/v1",
+      "MIDSCENE_MODEL_API_KEY": "fixture-default",
+      "MIDSCENE_MODEL_TIMEOUT": 1500,
+      "MIDSCENE_MODEL_FAMILY": "qwen2.5-vl",
+      "MIDSCENE_INSIGHT_MODEL_NAME": "model-insight",
+      "MIDSCENE_INSIGHT_MODEL_BASE_URL": "https://insight.invalid/v1",
+      "MIDSCENE_INSIGHT_MODEL_API_KEY": "fixture-insight",
+      "MIDSCENE_INSIGHT_MODEL_TIMEOUT": 2500,
+      "MIDSCENE_INSIGHT_MODEL_FAMILY": "qwen2.5-vl",
+      "MIDSCENE_PLANNING_MODEL_NAME": "model-planning",
+      "MIDSCENE_PLANNING_MODEL_BASE_URL": "https://planning.invalid/v1",
+      "MIDSCENE_PLANNING_MODEL_API_KEY": "fixture-planning",
+      "MIDSCENE_PLANNING_MODEL_TIMEOUT": 3500,
+      "MIDSCENE_PLANNING_MODEL_FAMILY": "qwen2.5-vl",
+      "MIDSCENE_LOCATE_MODEL_NAME": "model-locate",
+      "MIDSCENE_LOCATE_MODEL_BASE_URL": "https://locate.invalid/v1",
+      "MIDSCENE_LOCATE_MODEL_API_KEY": "fixture-locate",
+      "MIDSCENE_LOCATE_MODEL_TIMEOUT": 4500,
+      "MIDSCENE_LOCATE_MODEL_FAMILY": "qwen2.5-vl"
+    },
+    "expected": [
+      [
+        "default",
+        "default",
+        "model-default",
+        "https://default.invalid/v1",
+        "fixture-default",
+        1500
+      ],
+      [
+        "insight",
+        "insight",
+        "model-insight",
+        "https://insight.invalid/v1",
+        "fixture-insight",
+        2500
+      ],
+      [
+        "planning",
+        "planning",
+        "model-planning",
+        "https://planning.invalid/v1",
+        "fixture-planning",
+        3500
+      ],
+      [
+        "locate",
+        "locate",
+        "model-locate",
+        "https://locate.invalid/v1",
+        "fixture-locate",
+        4500
+      ]
+    ]
+  },
+  {
+    "config": {
+      "MIDSCENE_MODEL_NAME": "model-default",
+      "MIDSCENE_MODEL_BASE_URL": "https://default.invalid/v1",
+      "MIDSCENE_MODEL_API_KEY": "fixture-default",
+      "MIDSCENE_MODEL_TIMEOUT": 1500,
+      "MIDSCENE_MODEL_FAMILY": "qwen2.5-vl",
+      "MIDSCENE_INSIGHT_MODEL_NAME": "model-insight",
+      "MIDSCENE_INSIGHT_MODEL_BASE_URL": "https://insight.invalid/v1",
+      "MIDSCENE_INSIGHT_MODEL_API_KEY": "fixture-insight",
+      "MIDSCENE_INSIGHT_MODEL_TIMEOUT": 2500,
+      "MIDSCENE_INSIGHT_MODEL_FAMILY": "qwen2.5-vl"
+    },
+    "expected": [
+      [
+        "default",
+        "default",
+        "model-default",
+        "https://default.invalid/v1",
+        "fixture-default",
+        1500
+      ],
+      [
+        "insight",
+        "insight",
+        "model-insight",
+        "https://insight.invalid/v1",
+        "fixture-insight",
+        2500
+      ],
+      [
+        "planning",
+        "default",
+        "model-default",
+        "https://default.invalid/v1",
+        "fixture-default",
+        1500
+      ],
+      [
+        "locate",
+        "default",
+        "model-default",
+        "https://default.invalid/v1",
+        "fixture-default",
+        1500
+      ]
+    ]
+  },
+  {
+    "config": {
+      "MIDSCENE_MODEL_NAME": "model-default",
+      "MIDSCENE_MODEL_BASE_URL": "https://default.invalid/v1",
+      "MIDSCENE_MODEL_API_KEY": "fixture-default",
+      "MIDSCENE_MODEL_TIMEOUT": 1500,
+      "MIDSCENE_MODEL_FAMILY": "qwen2.5-vl"
+    },
+    "expected": [
+      [
+        "default",
+        "default",
+        "model-default",
+        "https://default.invalid/v1",
+        "fixture-default",
+        1500
+      ],
+      [
+        "insight",
+        "default",
+        "model-default",
+        "https://default.invalid/v1",
+        "fixture-default",
+        1500
+      ],
+      [
+        "planning",
+        "default",
+        "model-default",
+        "https://default.invalid/v1",
+        "fixture-default",
+        1500
+      ],
+      [
+        "locate",
+        "default",
+        "model-default",
+        "https://default.invalid/v1",
+        "fixture-default",
+        1500
+      ]
+    ]
+  }
+]

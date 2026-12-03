@@ -16,6 +16,8 @@ JS React 报告生成器 - 使用 JS 版本的 React 前端模板
 import json
 import time
 import uuid
+
+from pymidscene import __version__
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -106,6 +108,7 @@ class AIUsage:
     total_tokens: int = 0
     model_name: str | None = None
     time_cost: float | None = None  # 毫秒
+    intent: str | None = None
 
     def to_dict(self) -> dict:
         result: dict[str, Any] = {
@@ -115,6 +118,8 @@ class AIUsage:
         }
         if self.model_name:
             result["model_name"] = self.model_name
+        if self.intent:
+            result["intent"] = self.intent
         if self.time_cost is not None:
             result["time_cost"] = self.time_cost
         return result
@@ -173,9 +178,11 @@ class ExecutionTask:
     error: Optional[str] = None
     errorStack: Optional[str] = None
     errorMessage: Optional[str] = None
+    taskId: str = field(default_factory=lambda: uuid.uuid4().hex)
 
     def to_dict(self) -> dict:
         result: dict[str, Any] = {
+            "taskId": self.taskId,
             "type": self.type,
             "status": self.status,
         }
@@ -229,9 +236,11 @@ class ExecutionDump:
     description: Optional[str] = None
     tasks: List[ExecutionTask] = field(default_factory=list)
     logTime: int = 0  # 毫秒时间戳
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
     def to_dict(self) -> dict:
         return {
+            "id": self.id,
             "name": self.name,
             "description": self.description,
             "tasks": [t.to_dict() for t in self.tasks],
@@ -246,7 +255,7 @@ class GroupedActionDump:
     
     这是 HTML 报告中嵌入的顶层数据结构
     """
-    sdkVersion: str = "1.0.0-python"
+    sdkVersion: str = f"{__version__}-python"
     logTime: int = 0
     groupName: str = ""
     groupDescription: Optional[str] = None
@@ -272,7 +281,7 @@ class JSReactReportGenerator:
     Python 只负责生成 GroupedActionDump 数据，通过 <script type="midscene_web_dump"> 注入。
     """
     
-    VERSION = "1.0.0"
+    VERSION = __version__
     
     # JS 版本模板的缓存
     _js_template_cache: Optional[str] = None
@@ -402,6 +411,8 @@ class JSReactReportGenerator:
         # 任务结束时刻(epoch 毫秒). 不传则取"报告生成时刻" —— 那会让
         # timeline 上所有任务堆叠在同一时间点, 调用方应尽量传真实时间.
         ts: int | None = None,
+        ai_intent: Optional[str] = None,
+        user_context: Optional[str] = None,
     ):
         """
         添加执行任务
@@ -482,6 +493,7 @@ class JSReactReportGenerator:
                 completion_tokens=ai_completion_tokens or 0,
                 total_tokens=ai_tokens or (ai_prompt_tokens or 0) + (ai_completion_tokens or 0),
                 model_name=ai_model,
+                intent=ai_intent,
                 time_cost=float(duration_ms) if duration_ms else None,
             )
         
@@ -500,7 +512,7 @@ class JSReactReportGenerator:
         #   把它当多余一行显示)——留空让 paramStr 回退到 thought;元素描述本身
         #   由前面的 Locate 步骤承载。
         # - 其余(Insight/Locate)沿用 param.prompt(Locate 另附 bbox/output.element)
-        param = {}
+        param = {"userContext": user_context} if user_context else {}
         if prompt:
             if sub_type == "Assert":
                 param["assertion"] = prompt
@@ -578,6 +590,8 @@ class JSReactReportGenerator:
             screenshot_for_context = {"base64": ensure_data_url(screenshot_data)}
             
         ui_context = {
+            "shotSize": {"width": width, "height": height},
+            "shrunkShotToLogicalRatio": 1,
             "size": {
                 "width": width,
                 "height": height,

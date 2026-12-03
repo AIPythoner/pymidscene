@@ -1,0 +1,15 @@
+beforeAll:
+  - counter.add: { value: 1 }
+beforeEach:
+  - counter.add: { value: "${step}" }
+cases:
+  - name: First case
+    steps:
+      - counter.check: "3"
+  - name: Second case
+    steps:
+      - counter.check: "6"
+afterEach:
+  - counter.add: { value: 1 }
+afterAll:
+  - counter.check: "7"

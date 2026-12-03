@@ -1,21 +1,13 @@
 {
   "template_entrypoint": "report.html",
-  "official_report_compat_version": "upstream-dist-v1",
+  "official_report_compat_version": "v1.19.0",
   "source": {
     "upstream_project": "web-infra-dev/midscene",
-    "artifact": "apps/report/dist/index.html",
-    "artifact_path": "E:/AI/midscene-to-python/midscene-main/apps/report/dist/index.html",
+    "commit": "da6f80b281e3cf510fa58946c0beed3026aa0ef6",
+    "artifact": "@midscene/core@1.19.0/dist/lib/report-html-template.js#REPORT_HTML_TEMPLATE",
+    "sha256": "8582188e9565ea2e99d6b00d13c6304733eb914c3bdbb2b3f21fc9ce865da43e",
     "companion_assets_copied": [
       "static/wasm/9e906fbf.module.wasm"
-    ],
-    "companion_assets_observed_but_not_copied": [
-      "static/js/748.156afc6d.js.LICENSE.txt",
-      "static/js/index.876fcc28.js.LICENSE.txt",
-      "static/js/lib-react.048a7f0e.js.LICENSE.txt"
     ]
-  },
-  "provenance": {
-    "vendored_without_rebuild": true,
-    "notes": "Built upstream report dist artifact vendored for package-resource compatibility in Task 2."
   }
 }

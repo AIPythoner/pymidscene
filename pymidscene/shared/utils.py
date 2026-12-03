@@ -496,7 +496,7 @@ def adapt_bbox(
     result: Tuple[int, int, int, int]
     
     # Doubao/UI-TARS 使用 0-1000 归一化坐标
-    if model_family == 'doubao-vision' or is_ui_tars(model_family):
+    if model_family in ('doubao-vision', 'doubao-seed') or is_ui_tars(model_family):
         result = adapt_doubao_bbox(normalized_bbox, width, height)
     
     # Gemini 使用 0-1000 归一化坐标，但顺序不同

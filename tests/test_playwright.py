@@ -73,8 +73,8 @@ async def test_web_page_initialization(browser_context):
     web_page = WebPage(page)
 
     assert web_page.page == page
-    assert web_page.wait_for_navigation_timeout == 10000
-    assert web_page.wait_for_network_idle_timeout == 10000
+    assert web_page.wait_for_navigation_timeout == 5000
+    assert web_page.wait_for_network_idle_timeout == 2000
 
 
 @pytest.mark.asyncio
@@ -251,6 +251,7 @@ async def test_key_press(browser_context):
     web_page = WebPage(page)
 
     # 按 Enter 键
+    await page.locator("#test-input").focus()
     await web_page.key_press("Enter")
 
     # 验证按键效果

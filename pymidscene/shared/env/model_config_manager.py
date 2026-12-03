@@ -1,19 +1,20 @@
 """
 模型配置管理器 - 对应 packages/shared/src/env/model-config-manager.ts
 
-管理不同 intent（default、insight、planning）的模型配置。
+管理不同 intent（default、insight、planning、locate）的模型配置。
 """
 
 import os
 import json
 from typing import Dict, Any, Optional, Literal
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 
 from .constants import (
     KEYS_MAP,
     DEFAULT_MODEL_CONFIG_KEYS_LEGACY,
     MODEL_FAMILY_VALUES,
     INTENT_DEFAULT,
+    INTENT_LOCATE,
     INTENT_INSIGHT,
     INTENT_PLANNING,
     OPENAI_API_KEY,
@@ -35,7 +36,7 @@ from .constants import (
 from ..logger import logger
 
 
-TIntent = Literal["default", "insight", "planning"]
+TIntent = Literal["default", "insight", "planning", "locate"]
 
 
 def get_configured_max_tokens() -> "int | None":
@@ -75,6 +76,15 @@ class ModelConfig:
     http_proxy: Optional[str] = None
     openai_extra_config: Optional[Dict[str, Any]] = None
     model_description: str = ""
+    slot: str = "default"
+    protocol: str | None = None
+    endpoint: str | None = None
+    stream_mode: str = "non-stream"
+    extra_body: dict[str, Any] | None = None
+    reasoning_enabled: bool | Literal["default"] | None = None
+    reasoning_effort: str | None = None
+    reasoning_budget: int | None = None
+    response_format: str = "auto"
 
 
 def legacy_config_to_model_family(provider: Dict[str, Optional[str]]) -> Optional[str]:
@@ -159,6 +169,33 @@ def parse_openai_sdk_config(
 
     # 验证模型家族
     validate_model_family(model_family)
+    prefix = keys.model_name.removesuffix("NAME")
+
+    def option(suffix, allowed, default):
+        value = provider.get(prefix + suffix, default)
+        if value not in allowed:
+            raise ValueError(f"Invalid {prefix + suffix}: {value!r}")
+        return value
+
+    protocol = option("PROTOCOL", (None, "openai-chat", "openai-responses"), None)
+    endpoint = provider.get(prefix + "ENDPOINT") or None
+    if endpoint and model_family != "jev":
+        raise ValueError(f"{prefix}ENDPOINT is only supported for Jev")
+    if model_family == "jev" and protocol == "openai-responses":
+        raise ValueError("Jev uses System One and cannot use the Responses API")
+    stream_mode = option("STREAM_MODE", ("non-stream", "stream"), "non-stream")
+    response_format = option("RESPONSE_FORMAT", ("auto", "none"), "auto")
+    raw_extra_body = provider.get(prefix + "EXTRA_BODY_JSON")
+    extra_body = json.loads(raw_extra_body) if raw_extra_body else None
+    if extra_body is not None and not isinstance(extra_body, dict):
+        raise ValueError(f"{prefix}EXTRA_BODY_JSON must contain an object")
+    raw_reasoning = (provider.get(prefix + "REASONING_ENABLED") or "").lower().strip()
+    reasoning_enabled = {"true": True, "1": True, "false": False, "0": False, "default": "default"}.get(raw_reasoning)
+    raw_budget = provider.get(prefix + "REASONING_BUDGET")
+    try:
+        reasoning_budget = int(raw_budget) if raw_budget else None
+    except ValueError:
+        reasoning_budget = None
 
     # 解析数值配置 —— timeout 用 int(float()) 接受小数字符串(对齐 JS Number())
     timeout = None
@@ -225,6 +262,14 @@ def parse_openai_sdk_config(
         http_proxy=provider.get(keys.http_proxy) or legacy_http_proxy,
         openai_extra_config=openai_extra_config,
         model_description=model_description,
+        protocol=protocol,
+        endpoint=endpoint,
+        stream_mode=stream_mode,
+        extra_body=extra_body,
+        reasoning_enabled=reasoning_enabled,
+        reasoning_effort=provider.get(prefix + "REASONING_EFFORT"),
+        reasoning_budget=reasoning_budget,
+        response_format=response_format,
     )
 
 
@@ -253,7 +298,7 @@ def decide_model_config_from_intent(
     )
     config.intent = intent
 
-    if not config.openai_base_url:
+    if not (config.openai_base_url or config.endpoint):
         raise ValueError(
             f"Failed to get base URL of model (intent={intent}). "
             f"See https://midscenejs.com/model-strategy"
@@ -318,7 +363,7 @@ class ModelConfigManager:
         for key, value in config.items():
             if value is None:
                 continue
-            result[key] = str(value)
+            result[key] = json.dumps(value) if isinstance(value, dict) else str(value)
         return result
 
     def _initialize(self) -> None:
@@ -326,7 +371,7 @@ class ModelConfigManager:
         if self._is_initialized:
             return
 
-        if self._model_config:
+        if self._model_config is not None:
             self._isolated_mode = True
             config_map = self._normalize_model_config(self._model_config)
         else:
@@ -341,18 +386,15 @@ class ModelConfigManager:
                 "or pass model_config to the constructor."
             )
 
-        # 解析 insight 配置（回退到 default）
-        insight_config = decide_model_config_from_intent(INTENT_INSIGHT, config_map)
-
-        # 解析 planning 配置（回退到 default）
-        planning_config = decide_model_config_from_intent(INTENT_PLANNING, config_map)
-
-        self._model_config_map = {
-            INTENT_DEFAULT: default_config,
-            INTENT_INSIGHT: insight_config or default_config,
-            INTENT_PLANNING: planning_config or default_config,
-        }
-
+        configs = {INTENT_DEFAULT: default_config}
+        for intent in (INTENT_INSIGHT, INTENT_PLANNING, INTENT_LOCATE):
+            dedicated = decide_model_config_from_intent(intent, config_map)
+            configs[intent] = replace(
+                dedicated or default_config,
+                intent=intent,
+                slot=intent if dedicated else INTENT_DEFAULT,
+            )
+        self._model_config_map = configs
         self._is_initialized = True
 
     def clear_model_config_map(self) -> None:
@@ -370,7 +412,7 @@ class ModelConfigManager:
         获取指定 intent 的模型配置
 
         Args:
-            intent: 意图类型（default、insight、planning）
+            intent: 意图类型（default、insight、planning、locate）
 
         Returns:
             模型配置
@@ -385,10 +427,10 @@ class ModelConfigManager:
 
     def throw_error_if_non_vl_model(self) -> None:
         """如果不是 VL 模型则抛出错误"""
-        config = self.get_model_config(INTENT_DEFAULT)
+        config = self.get_model_config(INTENT_LOCATE)
         if not config.model_family:
             raise ValueError(
-                "MIDSCENE_MODEL_FAMILY is not set to a visual language model (VL model), "
+                f"{KEYS_MAP[config.slot].model_family} is not set to a visual language model (VL model), "
                 "the element localization cannot be achieved. "
                 "Check your model configuration."
             )

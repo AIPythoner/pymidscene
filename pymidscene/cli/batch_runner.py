@@ -47,9 +47,9 @@ def _apply_global_config(
     """
     has_target = any(
         getattr(script, k) is not None
-        for k in ("web", "android", "ios", "interface")
+        for k in ("web", "android", "ios", "connect", "computer", "harmony", "interface")
     )
-    for key in ("web", "android", "ios"):
+    for key in ("web", "android", "ios", "connect", "computer", "harmony"):
         override = global_config.get(key)
         if not override:
             continue

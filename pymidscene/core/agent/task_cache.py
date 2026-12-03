@@ -12,6 +12,7 @@ import os
 import re as _re
 import yaml
 import json
+import tempfile
 
 from ...shared.logger import logger
 from ...shared.utils import calculate_hash
@@ -200,6 +201,7 @@ class TaskCache:
 
         # 跟踪已匹配的缓存记录
         self.matched_cache_indices: Set[str] = set()
+        self._rejected_locates: dict[str, list[MatchCacheResult]] = {}
 
         logger.debug(
             f"TaskCache initialized: id={self.cache_id}, "
@@ -273,7 +275,13 @@ class TaskCache:
                     )
 
                     # 更新缓存内容
-                    self.cache.caches[i] = cache_item
+                    # The item can move when flush_cache(clean_unused=True) compacts the list.
+                    if isinstance(item, LocateCache) and isinstance(cache_item, LocateCache):
+                        item.cache = cache_item.cache
+                    elif isinstance(item, PlanningCache) and isinstance(cache_item, PlanningCache):
+                        item.yaml_workflow = cache_item.yaml_workflow
+                    else:
+                        raise ValueError("Cannot replace a cache entry of a different type")
 
                     if self.read_only_mode:
                         logger.debug("Read-only mode: cache updated in memory only")
@@ -316,6 +324,23 @@ class TaskCache:
             return
 
         self._flush_cache_to_file()
+
+    def reject_locate_hit(self, hit: MatchCacheResult) -> None:
+        """Keep the exact entry used by a failed action for its subsequent replan."""
+        prompt = hit.cache_content.prompt
+        if isinstance(prompt, str):
+            self._rejected_locates.setdefault(prompt, []).append(hit)
+
+    def save_locate(self, record: LocateCache, matched: MatchCacheResult | None) -> None:
+        pending = self._rejected_locates.get(record.prompt) if isinstance(record.prompt, str) else None
+        if matched is None and pending:
+            matched = pending.pop()
+            if not pending:
+                del self._rejected_locates[record.prompt]
+        if matched:
+            matched.update_fn(record)
+        else:
+            self.append_cache(record)
 
     def _load_cache_from_file(self) -> Optional[CacheFileContent]:
         """从文件加载缓存"""
@@ -397,7 +422,7 @@ class TaskCache:
         Args:
             clean_unused: 是否清理未使用的缓存
         """
-        if not self.cache_file_path:
+        if self.read_only_mode or not self.cache_file_path:
             logger.debug("No cache file path, will not write cache")
             return
 
@@ -421,6 +446,11 @@ class TaskCache:
                 cache for i, cache in enumerate(self.cache.caches)
                 if i in used_indices or i >= self.cache_original_length
             ]
+            self.cache_original_length = len(used_indices)
+            self.matched_cache_indices = {
+                f"{item.type}:{item.prompt if isinstance(item.prompt, str) else json.dumps(item.prompt, sort_keys=True)}:{i}"
+                for i, item in enumerate(self.cache.caches[:self.cache_original_length])
+            }
 
             cleaned_count = original_length - len(self.cache.caches)
             if cleaned_count > 0:
@@ -461,8 +491,12 @@ class TaskCache:
                 })
 
         # 写入 YAML 文件
+        temporary = None
         try:
-            with open(self.cache_file_path, 'w', encoding='utf-8') as f:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.cache_file_path.parent, delete=False
+            ) as f:
+                temporary = Path(f.name)
                 yaml.dump(
                     data,
                     f,
@@ -470,6 +504,7 @@ class TaskCache:
                     allow_unicode=True,
                     sort_keys=False
                 )
+            temporary.replace(self.cache_file_path)
 
             logger.debug(
                 f"Cache flushed to file: {self.cache_file_path}, "
@@ -484,6 +519,9 @@ class TaskCache:
 
         except Exception as e:
             logger.error(f"Failed to write cache file: {self.cache_file_path}, error: {e}")
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def get_stats(self) -> Dict[str, Any]:
         """获取缓存统计信息"""

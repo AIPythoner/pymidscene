@@ -389,6 +389,24 @@ class AndroidDevice(AbstractInterface):
         if should_cache and self._cached_screen_size:
             return self._cached_screen_size
 
+        if self.options.display_id is not None:
+            dump = await self.shell("dumpsys display")
+            viewport = self._display_viewport(dump)
+            if self.options.use_physical_display_id_for_display_lookup:
+                line = await self._physical_display_info(dump)
+                frame = re.search(r"\breal (\d+) x (\d+)", line)
+                orientation = re.search(r"\brotation (\d+)", line)
+            else:
+                frame = re.search(r"physicalFrame=Rect\(\d+, \d+ - (\d+), (\d+)\)", viewport)
+                orientation = re.search(r"\borientation=(\d+)", viewport)
+            if frame and orientation:
+                size = "x".join(frame.groups())
+                result = {"override": size, "physical": size, "orientation": int(orientation[1]),
+                          "isCurrentOrientation": True}
+                if should_cache:
+                    self._cached_screen_size = result
+                return result
+
         stdout = await self.shell("wm size")
         override_match = re.search(r"Override size: ([^\r\n]+)", stdout)
         physical_match = re.search(r"Physical size: ([^\r\n]+)", stdout)
@@ -442,9 +460,45 @@ class AndroidDevice(AbstractInterface):
             self._cached_orientation = orientation
         return orientation
 
+    def _display_viewport(self, dump: str) -> str:
+        for viewport in re.findall(r"DisplayViewport\{[^}]*\}", dump):
+            if re.search(rf"\bdisplayId={self.options.display_id}\b", viewport):
+                return viewport
+        return ""
+
+    async def _physical_display_id(self, dump: str) -> str | None:
+        match = re.search(r"""\buniqueId=['"]local:(\d+)['"]""", self._display_viewport(dump))
+        if match:
+            return match[1]
+        for block in re.split(r"(?m)(?=^\s*mDisplayId=\d+\b)", dump):
+            if re.match(rf"\s*mDisplayId={self.options.display_id}\b", block):
+                match = re.search(r'mBaseDisplayInfo=.*\buniqueId "local:(\d+)"', block)
+                if match:
+                    return match[1]
+        info = await self.shell(f"dumpsys SurfaceFlinger --display-id {self.options.display_id}")
+        match = re.search(rf"Display (\d+) \(HWC display {self.options.display_id}\):", info)
+        return match[1] if match else None
+
+    async def _physical_display_info(self, dump: str) -> str:
+        physical = await self._physical_display_id(dump)
+        if physical:
+            for line in dump.splitlines():
+                if re.search(rf"""uniqueId ['"]local:{physical}['"]""", line) and "real " in line:
+                    return line
+        return ""
+
     async def _get_display_density(self) -> int:
         """对齐 JS `getDisplayDensity`."""
         try:
+            if self.options.display_id is not None:
+                dump = await self.shell("dumpsys display")
+                if self.options.use_physical_display_id_for_display_lookup:
+                    match = re.search(r"\bdensity (\d+)", await self._physical_display_info(dump))
+                else:
+                    block = re.search(rf"(?ms)^\s*mDisplayId={self.options.display_id}\b(.*?)(?=^\s*mDisplayId=|\Z)", dump)
+                    match = re.search(r"DisplayInfo\{[^}]*\bdensity (\d+)", block[1]) if block else None
+                if match and int(match[1]) > 0:
+                    return int(match[1])
             stdout = await self.shell("wm density")
             # 输出形如: "Physical density: 420\n Override density: 480"
             override = re.search(r"Override density: (\d+)", stdout)
@@ -523,18 +577,23 @@ class AndroidDevice(AbstractInterface):
 
         png_bytes: Optional[bytes] = None
         try:
-            img = await asyncio.to_thread(
-                self._screenshot_via_adbutils, device
-            )
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            data = buf.getvalue()
-            if min_bytes > 0 and len(data) < min_bytes:
+            if self.options.display_id is not None and self.options.use_physical_display_id_for_screenshot:
+                physical = await self._physical_display_id(await self.shell("dumpsys display"))
+                if physical is None:
+                    raise RuntimeError(f"Cannot resolve physical display {self.options.display_id}")
+                png_bytes = await self._screenshot_via_screencap(physical)
+            else:
+                img = await asyncio.to_thread(self._screenshot_via_adbutils, device)
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                png_bytes = buf.getvalue()
+            if min_bytes > 0 and len(png_bytes) < min_bytes:
                 raise RuntimeError(
-                    f"Screenshot buffer too small: {len(data)} bytes"
+                    f"Screenshot buffer too small: {len(png_bytes)} bytes"
                 )
-            png_bytes = data
         except Exception as exc:
+            if self.options.display_id is not None and self.options.use_physical_display_id_for_screenshot:
+                raise
             logger.debug(
                 f"adbutils screenshot failed, fallback to screencap: {exc}"
             )
@@ -568,22 +627,17 @@ class AndroidDevice(AbstractInterface):
             try:
                 return device.screenshot(display_id=display_id, error_ok=False)
             except TypeError:
-                # 旧版本 adbutils 不支持 display_id / error_ok 参数
-                pass
+                return device.screenshot(display_id=display_id)
         try:
             return device.screenshot(error_ok=False)
         except TypeError:
             return device.screenshot()
 
-    async def _screenshot_via_screencap(self) -> bytes:
+    async def _screenshot_via_screencap(self, physical_id: str | None = None) -> bytes:
         """shell screencap + adb pull 的 fallback 实现."""
         device = self._require_device()
         remote_path = f"/data/local/tmp/midscene_screenshot_{int(time.time()*1000)}.png"
-        display_arg = (
-            f" -d {self.options.display_id}"
-            if self.options.display_id is not None
-            else ""
-        )
+        display_arg = f" -d {physical_id}" if physical_id else self._display_arg()
         try:
             await self.shell(f"screencap -p{display_arg} {remote_path}")
             data = await asyncio.to_thread(self._sync_pull_bytes, device, remote_path)

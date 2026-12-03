@@ -40,6 +40,34 @@ def _load_dotenv(config: BatchRunnerConfig) -> None:
 
 
 async def _amain(argv: list[str]) -> int:
+    from .platform import PLATFORMS
+
+    if argv and argv[0] in PLATFORMS:
+        from .platform import run_cli
+
+        return await run_cli(argv[0], argv[1:])
+    if argv[:1] == ["connect"]:
+        from ..connect.cli import run_cli
+        return await run_cli(argv[1:])
+    if argv[:1] == ["test"]:
+        from ..test.cli import run_cli
+        return await run_cli(argv[1:])
+    if argv[:1] == ["recorder"]:
+        from ..recorder import run_cli
+
+        return await run_cli(argv[1:])
+    if argv[:1] == ["report"]:
+        from ..test.report_cli import run_cli
+
+        return await run_cli(argv[1:])
+    if argv[:1] == ["benchmark-grounding"] or argv[:2] == ["model", "benchmark-grounding"]:
+        from ..benchmark_grounding import benchmark_cli
+
+        return await benchmark_cli(argv[1:] if argv[0] == "benchmark-grounding" else argv[2:])
+    if argv[:1] == ["model"]:
+        from .model import run_cli
+
+        return await run_cli(argv[1:])
     options = parse_args(argv)
     print(welcome_banner(__version__))
 

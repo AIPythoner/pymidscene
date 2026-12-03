@@ -66,7 +66,7 @@ _ACTION_LIST = """\
 """
 
 
-def system_prompt_to_plan() -> str:
+def system_prompt_to_plan(*, effort: str = "balance") -> str:
     """生成默认规划器的 XML 单动作系统 Prompt(对齐 JS systemPromptToTaskPlanning)。"""
     preferred_language = get_preferred_language()
 
@@ -84,7 +84,19 @@ The `log` field is a brief preamble message to the user explaining what you're a
 - "Previous action failed to find the button, I will try again"\
 """
 
-    return f"""\
+    if effort == "fast":
+        return (
+            "Choose the next single action using the latest screenshot. Return only "
+            "<action-type>NAME</action-type><action-param-json>{...}</action-param-json>, "
+            'or <complete-task success="true|false">result</complete-task>. '
+            "Do not output thought or log tags. Available actions:\n" + _ACTION_LIST
+        )
+    planning_guidance = (
+        "Track sub-goals across turns. Use <update-plan-content> with numbered "
+        '<sub-goal index="1" status="pending|finished"> entries as the plan changes.\n'
+        if effort == "deepThink" else ""
+    )
+    return planning_guidance + f"""\
 Target: User will give you an instruction, some screenshots and previous logs indicating what has been done. Your task is to accomplish the instruction.
 
 Please tell what the next ONE action is (or null if no action should be done) to accomplish the instruction.
@@ -168,7 +180,7 @@ def plan_task_prompt(
 
 
 def parse_planning_response(
-    response_text: str, model_family: str | None = None
+    response_text: str, model_family: str | None = None, *, require_log: bool = True
 ) -> dict[str, Any]:
     """解析 XML 单动作规划响应(对齐 JS parseXMLPlanningResponse)。
 
@@ -202,7 +214,7 @@ def parse_planning_response(
         finalize_success = complete_match.group(1) == "true"
         finalize_message = complete_match.group(2).strip() or None
 
-    if not log:
+    if require_log and not log:
         raise ValueError("Missing required field: log")
 
     action: dict[str, Any] | None = None

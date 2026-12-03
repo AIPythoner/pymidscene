@@ -123,6 +123,27 @@ class TestScreenshotAndSize:
         assert size["width"] == 540
         assert size["height"] == 1200
 
+    @pytest.mark.asyncio
+    async def test_rotated_secondary_display(self, fake_adb_device, monkeypatch):
+        dump = """
+DisplayViewport{displayId=0, uniqueId='local:100', orientation=0, physicalFrame=Rect(0, 0 - 300, 400)}
+DisplayViewport{displayId=2, uniqueId='local:9001', orientation=1, physicalFrame=Rect(0, 0 - 800, 600)}
+mDisplayId=2
+mBaseDisplayInfo=DisplayInfo{uniqueId "local:9001", real 800 x 600, rotation 1, density 320}
+"""
+        fake_adb_device.on_shell(r"^dumpsys display$", dump)
+        dev = AndroidDevice("s1", AndroidDeviceOpt(display_id=2, use_physical_display_id_for_display_lookup=True))
+        monkeypatch.setattr(dev, "_connect_sync", lambda: setattr(dev, "_adb_device", fake_adb_device))
+        await dev.connect()
+        try:
+            size = await dev.get_size()
+            assert (size["width"], size["height"], size["dpr"]) == (400, 300, 2)
+            assert await dev._physical_display_id(dump) == "9001"
+            await dev.click(20, 25)
+            assert any("-d 2" in cmd and "40 50 40 50" in cmd for cmd in fake_adb_device.shell_calls)
+        finally:
+            await dev.destroy()
+
 
 # ------------------------------------------------------------
 # 指针操作: tap/swipe/long press

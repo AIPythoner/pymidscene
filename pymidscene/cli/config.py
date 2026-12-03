@@ -132,7 +132,7 @@ def _build_global_config(
 ) -> dict:
     """合并 web/android/ios 目标环境:CLI 覆盖配置文件。"""
     global_config: dict = {}
-    for key in ("web", "android", "ios"):
+    for key in ("web", "android", "ios", "connect", "computer", "harmony"):
         merged = _deep_merge(
             file_env.get(key), getattr(options, key) or None
         )

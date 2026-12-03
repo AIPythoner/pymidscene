@@ -89,6 +89,9 @@ class PlaywrightAgent:
         report_dir: Optional[str] = None,
         wait_for_navigation_timeout: Optional[int] = None,
         wait_for_network_idle_timeout: Optional[int] = None,
+        input_strategy: str = 'legacy',
+        keyboard_type_delay: float | None = None,
+        ai_contexts: dict[str, str] | None = None,
     ):
         """初始化 PlaywrightAgent"""
         # 创建 WebPage 适配器
@@ -96,12 +99,15 @@ class PlaywrightAgent:
             page,
             wait_for_navigation_timeout=wait_for_navigation_timeout,
             wait_for_network_idle_timeout=wait_for_network_idle_timeout,
+            input_strategy=input_strategy,
+            keyboard_type_delay=keyboard_type_delay,
         )
 
         # 创建内部 Agent
         self._agent = Agent(
             interface=self._web_page,
             model_config=model_config,
+            ai_contexts=ai_contexts,
             cache_id=cache_id,
             cache_strategy=cache_strategy,
             enable_recording=enable_recording,
@@ -119,7 +125,20 @@ class PlaywrightAgent:
 
     # ==================== 核心 AI 方法 ====================
 
-    async def ai_locate(self, description: str) -> Optional[LocateResultElement]:
+    def set_ai_context(self, target: str, context: str | None) -> None:
+        self._agent.set_ai_context(target, context)
+
+    async def freeze_page_context(self) -> None:
+        await self._agent.freeze_page_context()
+
+    async def unfreeze_page_context(self) -> None:
+        await self._agent.unfreeze_page_context()
+
+    @property
+    def metrics(self) -> dict:
+        return self._agent.metrics
+
+    async def ai_locate(self, description: str, **options) -> Optional[LocateResultElement]:
         """
         AI 元素定位
 
@@ -129,9 +148,9 @@ class PlaywrightAgent:
         Returns:
             定位结果，包含 center、rect 等信息
         """
-        return await self._agent.ai_locate(description)
+        return await self._agent.ai_locate(description, **options)
 
-    async def ai_click(self, description: str) -> bool:
+    async def ai_click(self, description: str, **options) -> bool:
         """
         AI 点击操作
 
@@ -141,9 +160,9 @@ class PlaywrightAgent:
         Returns:
             是否成功点击
         """
-        return await self._agent.ai_click(description)
+        return await self._agent.ai_click(description, **options)
 
-    async def ai_input(self, description: str, text: str) -> bool:
+    async def ai_input(self, description: str, text: str, **options) -> bool:
         """
         AI 输入操作
 
@@ -154,13 +173,12 @@ class PlaywrightAgent:
         Returns:
             是否成功输入
         """
-        return await self._agent.ai_input(description, text)
+        return await self._agent.ai_input(description, text, **options)
 
     async def ai_query(
         self,
         data_schema: str | Dict[str, str],
-        use_cache: bool = True,
-    ) -> Dict[str, Any]:
+        use_cache: bool = True, **options) -> Dict[str, Any]:
         """
         AI 数据提取
 
@@ -171,9 +189,9 @@ class PlaywrightAgent:
         Returns:
             提取的结构化数据
         """
-        return await self._agent.ai_query(data_schema, use_cache)
+        return await self._agent.ai_query(data_schema, use_cache, **options)
 
-    async def ai_assert(self, assertion: str, error_message: Optional[str] = None) -> bool:
+    async def ai_assert(self, assertion: str, error_message: Optional[str] = None, **options) -> bool:
         """
         AI 断言
 
@@ -184,9 +202,9 @@ class PlaywrightAgent:
         Raises:
             AssertionError: 断言失败时抛出
         """
-        return await self._agent.ai_assert(assertion, error_message or "")
+        return await self._agent.ai_assert(assertion, error_message or "", **options)
 
-    async def ai_action(self, action: str) -> bool:
+    async def ai_action(self, action: str, **options) -> bool:
         """
         执行 AI 动作（完整的 plan-execute-replan 循环）
 
@@ -201,9 +219,9 @@ class PlaywrightAgent:
         Returns:
             是否成功执行
         """
-        return await self._agent.ai_act(action)
+        return await self._agent.ai_act(action, **options)
 
-    async def ai_act(self, action: str) -> bool:
+    async def ai_act(self, action: str, **options) -> bool:
         """
         ai_action 的别名（与 JS 版本 aiAct 对齐）
 
@@ -213,7 +231,7 @@ class PlaywrightAgent:
         Returns:
             是否成功执行
         """
-        return await self._agent.ai_act(action)
+        return await self._agent.ai_act(action, **options)
 
     async def ai_wait_for(
         self,

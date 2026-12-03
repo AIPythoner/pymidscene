@@ -1,0 +1,442 @@
+{
+  "tap": {
+    "type": "object",
+    "properties": {
+      "point": {
+        "type": "object",
+        "properties": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ],
+        "additionalProperties": false
+      },
+      "duration": {
+        "type": "number",
+        "minimum": 0,
+        "description": "Duration in milliseconds"
+      }
+    },
+    "required": [
+      "point"
+    ],
+    "additionalProperties": false
+  },
+  "doubleClick": {
+    "type": "object",
+    "properties": {
+      "point": {
+        "type": "object",
+        "properties": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "point"
+    ],
+    "additionalProperties": false
+  },
+  "rightClick": {
+    "type": "object",
+    "properties": {
+      "point": {
+        "type": "object",
+        "properties": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "point"
+    ],
+    "additionalProperties": false
+  },
+  "middleClick": {
+    "type": "object",
+    "properties": {
+      "point": {
+        "type": "object",
+        "properties": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "point"
+    ],
+    "additionalProperties": false
+  },
+  "hover": {
+    "type": "object",
+    "properties": {
+      "point": {
+        "type": "object",
+        "properties": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "point"
+    ],
+    "additionalProperties": false
+  },
+  "longPress": {
+    "type": "object",
+    "properties": {
+      "point": {
+        "type": "object",
+        "properties": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ],
+        "additionalProperties": false
+      },
+      "duration": {
+        "type": "number",
+        "minimum": 0,
+        "description": "Duration in milliseconds"
+      }
+    },
+    "required": [
+      "point"
+    ],
+    "additionalProperties": false
+  },
+  "dragAndDrop": {
+    "type": "object",
+    "properties": {
+      "from": {
+        "type": "object",
+        "properties": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ],
+        "additionalProperties": false
+      },
+      "to": {
+        "type": "object",
+        "properties": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "from",
+      "to"
+    ],
+    "additionalProperties": false
+  },
+  "swipe": {
+    "type": "object",
+    "properties": {
+      "from": {
+        "type": "object",
+        "properties": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ],
+        "additionalProperties": false
+      },
+      "to": {
+        "type": "object",
+        "properties": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ],
+        "additionalProperties": false
+      },
+      "duration": {
+        "type": "number",
+        "minimum": 0,
+        "description": "Duration in milliseconds"
+      },
+      "repeat": {
+        "type": "integer",
+        "minimum": 1
+      }
+    },
+    "required": [
+      "from",
+      "to"
+    ],
+    "additionalProperties": false
+  },
+  "pinch": {
+    "type": "object",
+    "properties": {
+      "center": {
+        "type": "object",
+        "properties": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ],
+        "additionalProperties": false
+      },
+      "startDistance": {
+        "type": "number"
+      },
+      "endDistance": {
+        "type": "number"
+      },
+      "duration": {
+        "type": "number",
+        "minimum": 0,
+        "description": "Duration in milliseconds"
+      }
+    },
+    "required": [
+      "center",
+      "startDistance",
+      "endDistance",
+      "duration"
+    ],
+    "additionalProperties": false
+  },
+  "typeText": {
+    "type": "object",
+    "properties": {
+      "text": {
+        "type": "string"
+      },
+      "replace": {
+        "type": "boolean"
+      },
+      "focusOnly": {
+        "type": "boolean"
+      },
+      "autoDismissKeyboard": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "text"
+    ],
+    "additionalProperties": false
+  },
+  "keyboardPress": {
+    "type": "object",
+    "properties": {
+      "key": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "required": [
+      "key"
+    ],
+    "additionalProperties": false
+  },
+  "clearInput": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "cursorMove": {
+    "type": "object",
+    "properties": {
+      "direction": {
+        "type": "string",
+        "enum": [
+          "left",
+          "right"
+        ]
+      },
+      "times": {
+        "type": "integer",
+        "minimum": 1
+      }
+    },
+    "required": [
+      "direction"
+    ],
+    "additionalProperties": false
+  },
+  "scroll": {
+    "type": "object",
+    "properties": {
+      "direction": {
+        "type": "string",
+        "enum": [
+          "up",
+          "down",
+          "left",
+          "right"
+        ]
+      },
+      "scrollType": {
+        "type": "string",
+        "enum": [
+          "singleAction",
+          "scrollToBottom",
+          "scrollToTop",
+          "scrollToRight",
+          "scrollToLeft"
+        ]
+      },
+      "distance": {
+        "type": "number"
+      },
+      "locate": {
+        "type": "object",
+        "description": "An element located on the screenshot",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "center": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "rect": {
+            "type": "object",
+            "properties": {
+              "left": {
+                "type": "number"
+              },
+              "top": {
+                "type": "number"
+              },
+              "width": {
+                "type": "number"
+              },
+              "height": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "left",
+              "top",
+              "width",
+              "height"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "center",
+          "rect"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "additionalProperties": false
+  },
+  "backButton": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "homeButton": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "recentAppsButton": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  }
+}

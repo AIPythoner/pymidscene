@@ -67,11 +67,17 @@ class MidsceneYamlScript:
     config: dict = field(default_factory=dict)
     agent: dict = field(default_factory=dict)
     tasks: list[MidsceneYamlTask] = field(default_factory=list)
+    connect: dict | None = None
+    harmony: dict | None = None
+    computer: dict | None = None
 
     @property
     def target_block(self) -> dict:
         """供 ``config.output`` 等读取的"目标块"(web/android/ios/config 优先级)。"""
-        return self.web or self.android or self.ios or self.config or {}
+        return (
+            self.web or self.android or self.ios or self.connect or self.harmony
+            or self.computer or self.config or {}
+        )
 
 
 def parse_yaml_script(
@@ -86,7 +92,7 @@ def parse_yaml_script(
     4. 断言 ``tasks`` 是数组;
     5. 把废弃的 ``target`` 规整成 ``web``。
     """
-    if "android" in content:
+    if "android" in content or "harmony" in content:
         content = _DEVICE_ID_RE.sub(r'\1"\2"', content)
 
     interpolated = interpolate_env_vars(content)
@@ -134,6 +140,9 @@ def parse_yaml_script(
         web=web,
         android=data.get("android"),
         ios=data.get("ios"),
+        connect=data.get("connect"),
+        harmony=data.get("harmony"),
+        computer=data.get("computer"),
         interface=data.get("interface"),
         config=data.get("config") or {},
         agent=data.get("agent") or {},
@@ -149,7 +158,7 @@ def load_yaml_script(file_path: str) -> MidsceneYamlScript:
 
 
 def detect_target_type(script: MidsceneYamlScript) -> str:
-    """返回 ``'web'|'android'|'ios'|'interface'``;若有 0 或 ≥2 个则报错。
+    """识别目标平台，要求恰好一个目标。
 
     对齐 create-yaml-player.ts 的目标检测:只允许恰好一个平台块。
     """
@@ -159,6 +168,9 @@ def detect_target_type(script: MidsceneYamlScript) -> str:
             ("web", script.web),
             ("android", script.android),
             ("ios", script.ios),
+            ("connect", script.connect),
+            ("harmony", script.harmony),
+            ("computer", script.computer),
             ("interface", script.interface),
         )
         if value is not None
@@ -171,7 +183,7 @@ def detect_target_type(script: MidsceneYamlScript) -> str:
     if not present:
         raise ValueError(
             "No valid interface configuration found "
-            "(expected one of: web / android / ios / interface)"
+            "(expected one of: web / android / ios / connect / harmony / computer / interface)"
         )
     return present[0]
 

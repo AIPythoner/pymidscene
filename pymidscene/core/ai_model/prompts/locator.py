@@ -5,6 +5,7 @@
 """
 
 from .common import bbox_description, get_preferred_language, ModelFamily
+from ..locate_coordinates import LOCATE_FIELDS
 
 
 def system_prompt_to_locate_element(model_family: ModelFamily = None) -> str:
@@ -19,6 +20,26 @@ def system_prompt_to_locate_element(model_family: ModelFamily = None) -> str:
     """
     preferred_language = get_preferred_language()
     bbox_comment = bbox_description(model_family)
+    if model_family == "deepseek":
+        return (
+            "Find the center of the requested UI element in the screenshot. Return only "
+            "<｜｜point｜｜>[x,y]<｜｜/point｜｜> using integer values normalized to 0-1000."
+        )
+    if model_family in LOCATE_FIELDS:
+        key, _, length, normalization = LOCATE_FIELDS[model_family]
+        shape = "[x,y]" if length == 2 else "[xmin,ymin,xmax,ymax]"
+        units = f"normalized to 0-{normalization}" if normalization else "in screenshot pixels"
+        return (
+            f"Locate the requested UI element. Return a JSON object with {key} as {shape} {units}. "
+            f"If it is absent, leave {key} empty and explain why in an errors array in {preferred_language}."
+        )
+    if model_family in ("qwen2.5-vl", "qwen3-vl", "qwen3", "qwen3.5", "qwen3.6", "qwen4"):
+        key = "point" if model_family == "qwen4" else "bbox_2d"
+        shape = "[x, y]" if key == "point" else "[xmin, ymin, xmax, ymax]"
+        units = "actual screenshot pixels" if model_family == "qwen2.5-vl" else "coordinates normalized to 0-1000"
+        return (f"Locate the requested UI element in the supplied screenshot. Return a JSON object "
+                f"with {key} as {shape} in {units}. If absent, return an empty {key} array "
+                f"and an errors array explaining why in {preferred_language}.")
 
     return f"""
 ## Role:

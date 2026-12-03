@@ -62,6 +62,8 @@ class IOSDeviceOpt:
     auto_dismiss_keyboard: bool = True
     app_name_mapping: dict[str, str] = field(default_factory=dict)
     keyboard_dismiss_keys: Optional[list[str]] = None
+    wda_display_id: int | None = None
+    default_active_application: str | None = None
 
 
 # 默认 scroll-until 检测参数 (对齐 JS)
@@ -111,8 +113,7 @@ class IOSDevice(AbstractInterface):
         self.device_id: str = "pending-connection"
         self.description: Optional[str] = None
         self.uri: Optional[str] = None
-        self._device_pixel_ratio: float = 1.0
-        self._dpr_initialized = False
+        self._configured_session: str | None = None
         self._destroyed = False
 
         self._app_name_mapping: dict[str, str] = {
@@ -139,23 +140,29 @@ class IOSDevice(AbstractInterface):
             raise RuntimeError(
                 f"IOSDevice {self.device_id} has been destroyed"
             )
-        if self.wda.session_id:
+        if self.wda.session_id and self.wda.session_id == self._configured_session:
             return
-        await self.wda.create_session(self.options.capabilities)
-        info = await self.wda.get_device_info()
-        if info and info.get("udid"):
-            self.device_id = info["udid"]
+        if not self.wda.session_id:
+            await self.wda.create_session(self.options.capabilities)
         try:
+            if self.options.wda_display_id is not None:
+                await self.wda.select_display(self.options.wda_display_id)
+            if self.options.default_active_application:
+                await self.wda.set_default_active_application(self.options.default_active_application)
             size = await self.get_size()
+            info = await self.wda.get_device_info() or {}
+            self.device_id = info.get("udid") or self.device_id
             self.description = (
                 f"UDID: {self.device_id}\n"
-                f"Name: {(info or {}).get('name', '')}\n"
-                f"Model: {(info or {}).get('model', '')}\n"
+                f"Name: {info.get('name', '')}\n"
+                f"Model: {info.get('model', '')}\n"
                 f"ScreenSize: {int(size['width'])}x{int(size['height'])} "
-                f"(DPR: {size.get('dpr')})"
+                f"(DPR: {size['dpr']})"
             )
-        except Exception as exc:  # pragma: no cover
-            logger.debug(f"IOS describe best-effort failed: {exc}")
+            self._configured_session = self.wda.session_id
+        except BaseException:
+            await self.wda.delete_session()
+            raise
 
     async def destroy(self) -> None:
         if self._destroyed:
@@ -174,30 +181,10 @@ class IOSDevice(AbstractInterface):
     # 屏幕信息
     # ------------------------------------------------------------------
 
-    async def _init_dpr(self) -> None:
-        if self._dpr_initialized:
-            return
-        scale = await self.wda.get_screen_scale()
-        if not scale or scale <= 0:
-            # 对齐 JS: 拿不到 DPR 直接报错. 静默回退 1.0 会让 Retina 设备
-            # 上截图(物理像素)与坐标(逻辑点)的换算全部错位且无显式失败.
-            raise RuntimeError(
-                "Failed to get device pixel ratio from WebDriverAgent. "
-                "Check the WDA /wda/screen endpoint, or install Pillow so "
-                "the screenshot-based fallback can be used."
-            )
-        self._device_pixel_ratio = float(scale)
-        self._dpr_initialized = True
-
     async def get_size(self) -> Size:
-        """返回 CSS (逻辑像素) 尺寸 + dpr. 对齐 JS `size()`."""
-        await self._init_dpr()
-        window = await self.wda.get_window_size()
-        return {
-            "width": float(window["width"]),
-            "height": float(window["height"]),
-            "dpr": self._device_pixel_ratio,
-        }
+        """Read the selected display on each call so rotation is visible."""
+        geometry = await self.wda.get_display_size(self.options.wda_display_id)
+        return {"width": geometry["width"], "height": geometry["height"], "dpr": geometry["scale"]}
 
     # ------------------------------------------------------------------
     # 截图
@@ -495,7 +482,7 @@ class IOSDevice(AbstractInterface):
 
     async def app_switcher(self) -> None:
         """应用切换器. 对齐 JS `appSwitcher`."""
-        await self.wda.app_switcher()
+        await self.wda.app_switcher(self.options.wda_display_id)
 
     async def run_wda_request(
         self, method: str, endpoint: str, data: Optional[dict[str, Any]] = None
