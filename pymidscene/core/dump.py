@@ -9,6 +9,7 @@
 """
 
 import json
+import os
 import time
 import uuid
 from datetime import datetime
@@ -229,6 +230,7 @@ class SessionRecorder:
         auto_save: bool = True,
         session_id: Optional[str] = None,
         use_js_react_report: bool = True,  # 默认使用 JS React 报告生成器
+        report_file_name: Optional[str] = None,
     ):
         """
         初始化会话记录器
@@ -244,6 +246,7 @@ class SessionRecorder:
         self.auto_save = auto_save
         self.session_id = session_id or uuid.uuid4().hex
         self.use_js_react_report = use_js_react_report
+        self.report_file_name = report_file_name
 
         # 初始化组件
         self.run_manager = MidsceneRunManager(base_dir)
@@ -649,20 +652,35 @@ class SessionRecorder:
                 ts=step_ts,
             )
         
+    def _resolve_report_filename(self, filename: Optional[str] = None) -> Optional[str]:
+        raw = filename if filename is not None else (
+            self.report_file_name
+            if self.report_file_name is not None
+            else os.environ.get("MIDSCENE_REPORT_FILE_NAME")
+        )
+        if not raw or not raw.strip():
+            return None
+        resolved = raw.strip()
+        if not resolved.lower().endswith(".html"):
+            resolved = f"{resolved}.html"
+        return resolved
+
     def save_report(self, filename: Optional[str] = None) -> str:
         """
         保存 HTML 报告到文件
 
         Args:
-            filename: 文件名（可选）
+            filename: 文件名（可选；优先级：显式参数 > report_file_name > MIDSCENE_REPORT_FILE_NAME）
 
         Returns:
             保存的文件路径
         """
+        resolved_filename = self._resolve_report_filename(filename)
+
         # 优先使用 JS React 报告生成器
         if self.use_js_react_report and self.js_react_generator:
             try:
-                return self._save_js_react_report(filename)
+                return self._save_js_react_report(resolved_filename)
             except Exception as exc:
                 logger.warning(
                     "Official-style report save failed; "
@@ -674,7 +692,7 @@ class SessionRecorder:
         return self.report_generator.save(
             session,
             str(self.run_manager.report_dir),
-            filename
+            resolved_filename
         )
     
     def _save_js_react_report(self, filename: Optional[str] = None) -> str:
@@ -708,9 +726,12 @@ class SessionRecorder:
         logger.info(f"Dump saved to: {dump_path}")
         return str(dump_path)
 
-    def finish(self) -> Optional[str]:
+    def finish(self, filename: Optional[str] = None) -> Optional[str]:
         """
         结束会话并保存报告. 幂等: 重复调用返回上次的报告路径.
+
+        Args:
+            filename: 自定义报告文件名（可选，未传时回退至 report_file_name 或 MIDSCENE_REPORT_FILE_NAME）
 
         Returns:
             报告文件路径（如果 auto_save=True）
@@ -728,7 +749,7 @@ class SessionRecorder:
 
         self._finished = True
         if self.auto_save:
-            self._last_report_path = self.save_report()
+            self._last_report_path = self.save_report(filename=filename)
             return self._last_report_path
 
         return None
@@ -959,6 +980,7 @@ def create_session_recorder(
     base_dir: Optional[str] = None,
     auto_save: bool = True,
     use_js_react_report: bool = True,
+    report_file_name: Optional[str] = None,
 ) -> SessionRecorder:
     """
     创建会话记录器的便捷函数
@@ -972,7 +994,7 @@ def create_session_recorder(
     Returns:
         SessionRecorder 对象
     """
-    return SessionRecorder(driver_type, base_dir, auto_save, use_js_react_report=use_js_react_report)
+    return SessionRecorder(driver_type, base_dir, auto_save, use_js_react_report=use_js_react_report, report_file_name=report_file_name)
 
 
 def create_grouped_recorder(

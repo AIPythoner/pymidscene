@@ -92,6 +92,7 @@ class PlaywrightAgent:
         input_strategy: str = 'legacy',
         keyboard_type_delay: float | None = None,
         ai_contexts: dict[str, str] | None = None,
+        report_file_name: Optional[str] = None,
     ):
         """初始化 PlaywrightAgent"""
         # 创建 WebPage 适配器
@@ -113,6 +114,7 @@ class PlaywrightAgent:
             enable_recording=enable_recording,
             driver_type="playwright",
             report_dir=report_dir,
+            report_file_name=report_file_name,
         )
 
         # 保存原始 page 引用
@@ -293,26 +295,32 @@ class PlaywrightAgent:
 
     # ==================== 日志/报告方法 ====================
 
-    def finish(self) -> Optional[str]:
+    def finish(self, filename: Optional[str] = None) -> Optional[str]:
         """
         结束会话并生成 HTML 报告
 
         与 JS 版本对齐，在任务完成后调用此方法生成可视化报告。
         报告将保存到 midscene_run/report/ 目录。
 
+        Args:
+            filename: 自定义报告文件名（可选）
+
         Returns:
             报告文件路径（如果启用了记录）
         """
-        return self._agent.finish()
+        return self._agent.finish(filename=filename)
 
-    def save_report(self) -> Optional[str]:
+    def save_report(self, filename: Optional[str] = None) -> Optional[str]:
         """
         手动保存报告（不结束会话）
+
+        Args:
+            filename: 自定义报告文件名（可选）
 
         Returns:
             报告文件路径
         """
-        return self._agent.save_report()
+        return self._agent.save_report(filename=filename)
 
     def get_report_dir(self) -> Optional[str]:
         """

@@ -85,6 +85,7 @@ class Agent:
         driver_type: str = "playwright",
         report_dir: Optional[str] = None,
         ai_contexts: dict[str, str] | None = None,
+        report_file_name: Optional[str] = None,
     ):
         """
         初始化 Agent
@@ -140,7 +141,8 @@ class Agent:
             self.session_recorder = create_session_recorder(
                 driver_type=driver_type,
                 base_dir=report_dir,
-                auto_save=True
+                auto_save=True,
+                report_file_name=report_file_name,
             )
             # 同时保留旧的 recorder 以兼容
             self.recorder = ExecutionRecorder(
@@ -3579,28 +3581,34 @@ class Agent:
         if self.task_cache:
             self.task_cache._flush_cache_to_file(clean_unused=clean_unused)
 
-    def finish(self) -> Optional[str]:
+    def finish(self, filename: Optional[str] = None) -> Optional[str]:
         """
         结束会话并生成报告
+
+        Args:
+            filename: 自定义报告文件名（可选）
 
         Returns:
             报告文件路径（如果启用了记录）
         """
         if self.session_recorder:
-            report_path = self.session_recorder.finish()
+            report_path = self.session_recorder.finish(filename=filename)
             logger.info(f"Session finished, report saved to: {report_path}")
             return report_path
         return None
 
-    def save_report(self) -> Optional[str]:
+    def save_report(self, filename: Optional[str] = None) -> Optional[str]:
         """
         手动保存报告
+
+        Args:
+            filename: 自定义报告文件名（可选）
 
         Returns:
             报告文件路径
         """
         if self.session_recorder:
-            return self.session_recorder.save_report()
+            return self.session_recorder.save_report(filename=filename)
         return None
 
     def get_report_dir(self) -> Optional[str]:

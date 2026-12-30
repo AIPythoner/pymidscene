@@ -36,6 +36,7 @@ class IOSAgent:
         report_dir: Optional[str] = None,
         app_name_mapping: Optional[Dict[str, str]] = None,
         ai_contexts: dict[str, str] | None = None,
+        report_file_name: Optional[str] = None,
     ) -> None:
         self._device = device
         # device 构造时已合入 DEFAULT + IOSDeviceOpt.app_name_mapping;
@@ -54,6 +55,7 @@ class IOSAgent:
             enable_recording=enable_recording,
             driver_type="ios",
             report_dir=report_dir,
+            report_file_name=report_file_name,
         )
         logger.info(
             f"IOSAgent initialized: device={device.device_id}, "
@@ -162,11 +164,11 @@ class IOSAgent:
 
     # ==================== 日志 / 报告 ====================
 
-    def finish(self) -> Optional[str]:
-        return self._agent.finish()
+    def finish(self, filename: Optional[str] = None) -> Optional[str]:
+        return self._agent.finish(filename=filename)
 
-    def save_report(self) -> Optional[str]:
-        return self._agent.save_report()
+    def save_report(self, filename: Optional[str] = None) -> Optional[str]:
+        return self._agent.save_report(filename=filename)
 
     def get_report_dir(self) -> Optional[str]:
         return self._agent.get_report_dir()
